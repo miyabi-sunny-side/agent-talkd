@@ -46,8 +46,17 @@ export function prependOlder(
   };
 }
 
-export function displayText(rows: string[]): string {
+/** Rows to show: the blank rows below the last output are dropped. */
+export function displayRows(rows: string[]): string[] {
   let end = rows.length;
   while (end > 0 && rows[end - 1] === "") end--;
-  return rows.slice(0, end).join("\n");
+  return rows.slice(0, end);
+}
+
+/** A row that only draws a line with box-drawing characters, such as a TUI separator. */
+export function isRule(row: string): boolean {
+  const line = row.trim();
+  return (
+    /^[\u2500-\u257f ]+$/u.test(line) && line.replace(/ /g, "").length >= 3
+  );
 }

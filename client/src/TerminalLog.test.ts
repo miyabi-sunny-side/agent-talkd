@@ -92,3 +92,19 @@ it("shows a terminal agent's replies in 会話 and points the sender there", asy
     ),
   ).toBe(false);
 });
+
+it("keeps a ruled line on one line and the text around it as rows", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      rows(0, ["前の文", "─".repeat(119), "> 依頼", "返答の本文", ""], 3),
+    ),
+  );
+  render(TerminalLog, props);
+  await waitFor(() =>
+    expect(log()).toBe(`前の文${"─".repeat(119)}> 依頼\n返答の本文`),
+  );
+  const rules = screen.getByTestId("terminal-log").querySelectorAll(".rule");
+  expect(rules).toHaveLength(1);
+  expect(rules[0]!.textContent).toBe("─".repeat(119));
+});

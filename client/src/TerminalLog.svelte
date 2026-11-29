@@ -2,7 +2,8 @@
   import { tick, untrack, type Snippet } from "svelte";
   import { fetchTerminal, errorReason } from "./api";
   import {
-    displayText,
+    displayRows,
+    isRule,
     mergeTail,
     pollFrom,
     prependOlder,
@@ -166,9 +167,13 @@
         disabled={paging || !canRead}
         onclick={older}>前の出力</button
       >{:else}<p class="conversation-cwd">端末の出力の先頭です。</p>{/if}
-    <pre class="terminal-log" data-testid="terminal-log">{displayText(
-        log.rows,
-      )}</pre>
+    <!-- A ruled row is its own clipped block, so a narrow screen never wraps it. -->
+    {@const shown = displayRows(log.rows)}
+    <pre
+      class="terminal-log"
+      data-testid="terminal-log">{#each shown as row, index}{#if isRule(row)}<span
+            class="rule">{row}</span
+          >{:else}{row}{#if index + 1 < shown.length && !isRule(shown[index + 1]!)}{"\n"}{/if}{/if}{/each}</pre>
   {:else if !failure}<div class="panel-state" aria-busy="true">
       <span class="brush-loader"></span>
       <p>端末の出力を読み込んでいます</p>

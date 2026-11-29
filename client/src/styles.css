@@ -1192,6 +1192,12 @@ main.detail-view {
 .markdown-body h3 {
   font-size: 15px;
 }
+/* A ruled row stays one line: clipped to the width instead of wrapping. */
+.terminal-log .rule {
+  display: block;
+  overflow: hidden;
+  white-space: pre;
+}
 @media (max-width: 400px) {
   .screen-panel pre,
   .terminal-log {

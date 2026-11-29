@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { displayText, mergeTail, pollFrom, prependOlder } from "./terminal";
+import {
+  displayRows,
+  isRule,
+  mergeTail,
+  pollFrom,
+  prependOlder,
+} from "./terminal";
 
 const log = { start: 10, rows: ["a", "b", "c", "d"], live: 12 };
 
@@ -37,6 +43,20 @@ it("prepends only the page that ends where the log begins", () => {
   expect(prependOlder(log, { start: 7, rows: ["y", "z"] })).toBeNull();
 });
 
-it("shows rows as lines without the blank rows below the last output", () => {
-  expect(displayText(["one", "", "two", "", ""])).toBe("one\n\ntwo");
+it("shows rows without the blank rows below the last output", () => {
+  expect(displayRows(["one", "", "two", "", ""])).toEqual(["one", "", "two"]);
+});
+
+it("recognises rows that only draw a line", () => {
+  for (const row of ["─".repeat(119), "  ━━━━━━  ", "═══ ═══", "└──────┘"])
+    expect(isRule(row), row).toBe(true);
+  for (const row of [
+    "",
+    "──",
+    "> Auto mode ──────",
+    "──── 2 ────",
+    "? for shortcuts",
+    "-----",
+  ])
+    expect(isRule(row), row).toBe(false);
 });
