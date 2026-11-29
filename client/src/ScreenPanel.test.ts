@@ -18,7 +18,7 @@ function response(text = "one  two\n  indented") {
     session_id: props.session,
     text,
     captured_at: 1788700000000,
-    format: "text",
+    format: "ansi",
   });
 }
 it("fetches only when visible and preserves stale text with an explicit state", async () => {
@@ -70,7 +70,7 @@ it("reads an unregistered or unsupported terminal without a native session", asy
       terminal_id: props.terminal,
       session_id: null,
       text: "waiting for setup",
-      format: "text",
+      format: "ansi",
       captured_at: 1788700000000,
     }),
   );
@@ -83,4 +83,54 @@ it("reads an unregistered or unsupported terminal without a native session", asy
   ).searchParams;
   expect(query.get("terminal")).toBe(props.terminal);
   expect(query.has("session")).toBe(false);
+});
+
+it("shows the selected choice in colour and answers it with keys and text", async () => {
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) =>
+    path.startsWith("/api/screen")
+      ? response(
+          "Trust this folder?\r\n\x1b[38;5;12m> Yes\x1b[0m\r\n  \x1b[38;5;8mNo\x1b[0m",
+        )
+      : Response.json({ status: "submitted", body: init?.body }),
+  );
+  vi.stubGlobal("fetch", fetcher);
+  render(ScreenPanel, props);
+  const selected = await screen.findByText("> Yes");
+  expect(selected.style.color).toBe("rgb(92, 143, 255)");
+  expect(screen.getByTestId("terminal-text").textContent).toBe(
+    "Trust this folder?\n> Yes\n  No",
+  );
+  const reads = () =>
+    fetcher.mock.calls.filter((c) => String(c[0]).startsWith("/api/screen"))
+      .length;
+  const before = reads();
+  await fireEvent.click(screen.getByRole("button", { name: "下" }));
+  await screen.findByText("下 を送りました。");
+  await fireEvent.input(
+    screen.getByRole("textbox", { name: /端末へ打つ文字/ }),
+    { target: { value: "y" } },
+  );
+  await fireEvent.click(screen.getByRole("button", { name: "打って Enter" }));
+  await screen.findByText("文字と Enter を送りました。");
+  await fireEvent.input(
+    screen.getByRole("textbox", { name: /端末へ打つ文字/ }),
+    { target: { value: "ctrl+x f1" } },
+  );
+  await fireEvent.click(screen.getByRole("button", { name: "キーとして押す" }));
+  await screen.findByText("ctrl+x f1 を送りました。");
+  const writes = fetcher.mock.calls
+    .filter((c) => !String(c[0]).startsWith("/api/screen"))
+    .map((c) => [c[0], JSON.parse(String(c[1]!.body))]);
+  expect(writes).toEqual([
+    ["/api/keys", { pane_id: "w1:p3", session_id: "original", keys: ["down"] }],
+    [
+      "/api/input",
+      { pane_id: "w1:p3", session_id: "original", text: "y", enter: true },
+    ],
+    [
+      "/api/keys",
+      { pane_id: "w1:p3", session_id: "original", keys: ["ctrl+x", "f1"] },
+    ],
+  ]);
+  expect(reads()).toBeGreaterThanOrEqual(before + 3);
 });

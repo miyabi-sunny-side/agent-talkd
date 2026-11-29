@@ -11,8 +11,10 @@
 | 対象 CLI の会話（native 履歴） | `GET /api/conversation?pane=<pane>&session=<session_id>` |
 | 会話の前後ページ | 同 URL に `before=<cursor>` または `after=<cursor>`（排他） |
 | 対象の端末の出力 | `GET /api/terminal?pane=<pane>&terminal=<terminal_id>&session=<session_id>`（任意で `from=<row>` または `to=<row>`） |
-| 閲覧専用の現在画面 | `GET /api/screen?pane=<pane>&terminal=<terminal_id>`（任意で `session=<session_id>`） |
+| 現在画面 | `GET /api/screen?pane=<pane>&terminal=<terminal_id>`（任意で `session=<session_id>`、`format=ansi`） |
 | 原文メッセージ入力 | `POST /api/messages` |
+| キーを押す | `POST /api/keys` |
+| 文字を打つ | `POST /api/input` |
 | 手紙に添える画像の一時保存 | `POST /api/images?pane=<pane>&session=<session_id>` |
 
 ## 対象の一覧
@@ -34,7 +36,8 @@ Herdr が描画した端末の行を返します。行番号は Herdr が保持�
 
 画面取得は最大256 KiBです。取得前後の端末・セッションの一致を確認します。
 応答の識別子は`pane_id`、`terminal_id`、`session_id`です。
-表示内容は`text`、形式は`format: "text"`、取得時刻は`captured_at`（epoch milliseconds）に入ります。
+表示内容は`text`、形式は`format`、取得時刻は`captured_at`（epoch milliseconds）に入ります。
+`format=ansi`を付けると、Herdrの色の制御シーケンスを含む`format: "ansi"`の表示（上限1 MiB）を返します。
 
 ## メッセージの送信
 
@@ -44,7 +47,14 @@ Herdr が描画した端末の行を返します。行番号は Herdr が保持�
 {"pane_id":"w1:p3","session_id":"一覧の識別子","body":"原文"}
 ```
 
-本文は最大 32 KiB、空白だけの本文と改行・タブ以外の制御文字を拒否します。成功応答は `{"status":"submitted"}`。エラーは `{"error":{"code":"...","message":"..."}}` です。相手が入れ替わった場合は `session_changed`、Herdr が承認待ちを理由に断った場合は `blocked`（409、Herdr の理由を `message` に含む）です。CORS を開放せず、異なる Origin と cross-site fetch を拒否します。
+本文は最大 32 KiB、空白だけの本文と改行・タブ以外の制御文字を拒否します。成功応答は `{"status":"submitted","via":"prompt"}`。承認待ちで Herdr が prompt を断った場合は、同じ本文を端末へ文字と Enter として入力し、`"via":"input"` を返します。エラーは `{"error":{"code":"...","message":"..."}}` です。相手が入れ替わった場合は `session_changed` です。CORS を開放せず、異なる Origin と cross-site fetch を拒否します。
+
+## キーと文字
+
+どちらも相手の状態（承認待ち・作業中・状態不明）を問わず端末へ届けます。宛先の確かめと Origin 検査は送信と同じです。成功応答は `{"status":"submitted"}`。
+
+- `POST /api/keys`: `{"pane_id":"w1:p3","session_id":"一覧の識別子","keys":["down","enter"]}`。名前は Herdr が解釈します（`enter`・`esc`・`up`・`shift+tab`・`ctrl+c`・`alt+x`・`f1`・`y` など）。1回に32個まで、空白・制御文字を含む名前は拒否します。
+- `POST /api/input`: `{"pane_id":"w1:p3","session_id":"一覧の識別子","text":"y","enter":false}`。`enter: false` は確定せずに打ち、`true` は文字のあとに Enter を押します。本文と同じ制限です。
 
 ## 画像の一時保存
 

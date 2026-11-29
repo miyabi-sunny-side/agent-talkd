@@ -152,7 +152,7 @@ fn verified_session_lifecycle(pane: &str) {
     let body = json!({"pane_id":pane,"session_id":token,"body":"  原文\n$(literal) `本文`  "});
     assert_eq!(
         request(port, "POST", "/api/messages", Some(&body), "").1,
-        json!({"status":"submitted"}),
+        json!({"status":"submitted","via":"prompt"}),
         "{pane}: message is submitted"
     );
     assert_eq!(
@@ -284,9 +284,68 @@ fn verified_session_lifecycle(pane: &str) {
     );
     fixture.update(|state| state["row"]["agent_status"] = json!("blocked"));
     assert_eq!(
-        request(port, "POST", "/api/messages", Some(&body), "").1["error"]["code"],
-        "blocked",
-        "{pane}: Herdr's refusal of a blocked agent is reported"
+        request(port, "POST", "/api/messages", Some(&body), "").1,
+        json!({"status":"submitted","via":"input"}),
+        "{pane}: a blocked agent receives the letter as terminal input"
+    );
+    let keys = json!({"pane_id":pane,"session_id":token,"keys":["down","enter"]});
+    let typed = json!({"pane_id":pane,"session_id":token,"text":"y","enter":false});
+    for (path, write) in [("/api/keys", &keys), ("/api/input", &typed)] {
+        assert_eq!(
+            request(port, "POST", path, Some(write), "").1,
+            json!({"status":"submitted"}),
+            "{pane}: {path} reaches a blocked agent"
+        );
+        assert_eq!(
+            request(
+                port,
+                "POST",
+                path,
+                Some(write),
+                "Origin: https://unrelated.example\r\n"
+            )
+            .0,
+            403,
+            "{pane}: cross-origin {path} is rejected"
+        );
+    }
+    for (path, invalid) in [
+        (
+            "/api/keys",
+            json!({"pane_id":pane,"session_id":token,"keys":[]}),
+        ),
+        (
+            "/api/keys",
+            json!({"pane_id":pane,"session_id":token,"keys":["two words"]}),
+        ),
+        (
+            "/api/input",
+            json!({"pane_id":pane,"session_id":token,"text":"","enter":true}),
+        ),
+        (
+            "/api/input",
+            json!({"pane_id":pane,"session_id":token,"text":"x"}),
+        ),
+    ] {
+        assert_eq!(
+            request(port, "POST", path, Some(&invalid), "").0,
+            400,
+            "{pane}: {path} rejects {invalid}"
+        );
+    }
+    let writes: Vec<Value> = fixture
+        .calls()
+        .into_iter()
+        .filter(|call| call[0].as_str().is_some_and(|m| m.starts_with("pane.send")))
+        .collect();
+    assert_eq!(
+        writes,
+        vec![
+            json!(["pane.send_input", {"pane_id":pane,"text":body["body"],"keys":["enter"]}]),
+            json!(["pane.send_keys", {"pane_id":pane,"keys":["down","enter"]}]),
+            json!(["pane.send_text", {"pane_id":pane,"text":"y"}]),
+        ],
+        "{pane}: each write reaches the pane once"
     );
     let screen_path =
         format!("/api/screen?pane={encoded_pane}&terminal=terminal-1&session={token}");
@@ -306,13 +365,25 @@ fn verified_session_lifecycle(pane: &str) {
         "{pane}: screen[\"text\"]"
     );
     assert_eq!(screen["format"], "text", "{pane}: screen[\"format\"]");
+    let (status, ansi) = request(port, "GET", &format!("{screen_path}&format=ansi"), None, "");
+    assert_eq!(
+        (status, &ansi["format"]),
+        (200, &json!("ansi")),
+        "{pane}: colour screen: {ansi}"
+    );
     assert!(
         screen["captured_at"]
             .as_u64()
             .is_some_and(|at| at > 1_700_000_000_000),
         "{pane}: screen has a millisecond capture time: {screen}"
     );
-    for suffix in ["&pane=w1:p3", "&other=x", "&before=x", "&from=1"] {
+    for suffix in [
+        "&pane=w1:p3",
+        "&other=x",
+        "&before=x",
+        "&from=1",
+        "&format=html",
+    ] {
         assert_eq!(
             request(port, "GET", &format!("{screen_path}{suffix}"), None, "").0,
             400,
@@ -351,7 +422,7 @@ fn verified_session_lifecycle(pane: &str) {
     });
     assert_eq!(
         request(port, "POST", "/api/messages", Some(&body), "").1,
-        json!({"status":"submitted"}),
+        json!({"status":"submitted","via":"prompt"}),
         "{pane}: a new native session of the same agent still receives letters"
     );
     fixture.update(|state| state["row"]["terminal_id"] = json!("terminal-2"));
@@ -426,7 +497,7 @@ fn any_agent_kind_receives_letters_and_its_replies_are_read_from_the_terminal() 
             json!({"pane_id":pane,"session_id":token,"body":"一行目\n二行目 /tmp/image-a.png"});
         assert_eq!(
             request(port, "POST", "/api/messages", Some(&body), "").1,
-            json!({"status":"submitted"}),
+            json!({"status":"submitted","via":"prompt"}),
             "{pane} accepts a letter whatever its kind, state or registration"
         );
         assert_eq!(

@@ -10,14 +10,14 @@
 | --- | --- | --- |
 | 会話（native 履歴） | Codex / Claude Code が保存する native JSONL。Herdr は対象の native session ID / path を提供する | `src/history.rs` が HOME 配下の対象履歴を解決・照合し、user / assistant 本文とページを返す |
 | 会話（端末の出力） | native 履歴が報告されていない相手について、Herdr が保持する端末の行（`pane.read` の `recent`、それより前は `pane.scroll` と `visible`） | `src/herdr.rs` が対象の端末を取得前後に照合し、行番号つきの行を返す |
-| 端末画面 | Herdr の `pane.read`（`visible`・text） | `src/herdr.rs` が対象の端末を取得前後に照合し、現在の表示テキストと取得成功時刻を返す |
+| 端末画面 | Herdr の `pane.read`（`visible`・ANSI の色つき） | `src/herdr.rs` が対象の端末を取得前後に照合し、現在の表示テキストと取得成功時刻を返す |
 
 会話の原本は各 CLI と Herdr が所有する。agent-talk は別の会話 DB、複製ログ、独自の
 セッション管理を持たない。HOME と native reader は native 履歴の取得に使用する。
 履歴の所在・環境条件は [環境変数](operations.md#環境変数)、取得上限と
 カーソルは [HTTP API](api.md) に従う。
 
-端末画面は行と空白を保ったテキストであり、ピクセル画像や操作可能な端末ではない。
+端末画面は行・空白・色を保ったテキストであり、ピクセル画像ではない。キーと文字はその下の欄から送る。
 native 履歴が読める相手では、会話の代わりに端末の出力を使わない。
 会話を取得できない場合は会話側に理由を示し、端末画面は独立して閲覧できる。
 

@@ -15,7 +15,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::{
     config::Config,
-    herdr::{Herdr, Rows},
+    herdr::{Format, Herdr, Rows},
     history, images,
 };
 
@@ -103,6 +103,8 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
         (&Method::GET, "/api/terminal") => terminal(&console, request.uri().query()).await,
         (&Method::GET, "/api/conversation") => conversation(&console, request.uri().query()).await,
         (&Method::POST, "/api/messages") => submit(&console, request).await,
+        (&Method::POST, "/api/keys") => keys(&console, request).await,
+        (&Method::POST, "/api/input") => input(&console, request).await,
         (&Method::POST, "/api/images") => upload(&console, request).await,
         (_, path) if path.starts_with("/api/") || path == "/api" => {
             error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません")
@@ -133,7 +135,7 @@ async fn screen(console: &Console, query: Option<&str>) -> HttpResponse {
     };
     if query
         .keys()
-        .any(|key| !matches!(key.as_str(), "pane" | "terminal" | "session"))
+        .any(|key| !matches!(key.as_str(), "pane" | "terminal" | "session" | "format"))
     {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -141,9 +143,25 @@ async fn screen(console: &Console, query: Option<&str>) -> HttpResponse {
             "画面取得の指定を確認してください",
         );
     }
+    let format = match query.get("format").map(String::as_str) {
+        None | Some("text") => Format::Text,
+        Some("ansi") => Format::Ansi,
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "画面取得の指定を確認してください",
+            );
+        }
+    };
     match console
         .herdr
-        .screen(pane, terminal, query.get("session").map(String::as_str))
+        .screen(
+            pane,
+            terminal,
+            query.get("session").map(String::as_str),
+            format,
+        )
         .await
     {
         Ok(screen) => json_response(StatusCode::OK, &screen),
@@ -176,7 +194,10 @@ async fn terminal(console: &Console, query: Option<&str>) -> HttpResponse {
         (None, Some(Ok(to))) => Rows::Before(to),
         _ => return invalid(),
     };
-    if query.contains_key("before") || query.contains_key("after") {
+    if ["before", "after", "format"]
+        .iter()
+        .any(|key| query.contains_key(*key))
+    {
         return invalid();
     }
     match console.herdr.terminal(pane, terminal, session, rows).await {
@@ -193,7 +214,7 @@ async fn conversation(console: &Console, query: Option<&str>) -> HttpResponse {
             "宛先とセッションを指定してください",
         );
     };
-    if ["terminal", "from", "to"]
+    if ["terminal", "from", "to", "format"]
         .iter()
         .any(|key| query.contains_key(*key))
     {
@@ -236,10 +257,7 @@ struct Message {
 }
 
 fn validate_message(message: &Message) -> bool {
-    !message.pane_id.is_empty()
-        && message.pane_id.len() <= 256
-        && !message.session_id.is_empty()
-        && message.session_id.len() <= 4096
+    valid_target(&message.pane_id, &message.session_id)
         && crate::herdr::validate_message(&message.body).is_ok()
 }
 
@@ -268,13 +286,16 @@ fn same_origin(headers: &hyper::HeaderMap) -> bool {
         })
 }
 
-async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
+/// Read a same-origin JSON body for a write to the terminal.
+async fn json_body<T: serde::de::DeserializeOwned>(
+    request: Request<Incoming>,
+) -> Result<T, HttpResponse> {
     if !same_origin(request.headers()) {
-        return error_response(
+        return Err(error_response(
             StatusCode::FORBIDDEN,
             "cross_origin",
             "同じサイトから送信してください",
-        );
+        ));
     }
     if request
         .headers()
@@ -289,11 +310,11 @@ async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
                 .eq_ignore_ascii_case("application/json")
         })
     {
-        return error_response(
+        return Err(error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "invalid_content_type",
             "JSON で送信してください",
-        );
+        ));
     }
     let collected = tokio::time::timeout(
         Duration::from_secs(10),
@@ -301,18 +322,29 @@ async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
     )
     .await;
     let Ok(Ok(collected)) = collected else {
-        return error_response(
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
             "本文が大きすぎるか、受信が完了しませんでした",
-        );
+        ));
     };
-    let Ok(message) = serde_json::from_slice::<Message>(&collected.to_bytes()) else {
-        return error_response(
+    serde_json::from_slice::<T>(&collected.to_bytes()).map_err(|_| {
+        error_response(
             StatusCode::BAD_REQUEST,
             "invalid_body",
             "宛先・セッション・本文を確認してください",
-        );
+        )
+    })
+}
+
+fn valid_target(pane: &str, session: &str) -> bool {
+    !pane.is_empty() && pane.len() <= 256 && !session.is_empty() && session.len() <= 4096
+}
+
+async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let message = match json_body::<Message>(request).await {
+        Ok(message) => message,
+        Err(response) => return response,
     };
     if !validate_message(&message) {
         return error_response(
@@ -325,6 +357,73 @@ async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
     match console
         .herdr
         .send(&message.pane_id, &message.session_id, &message.body)
+        .await
+    {
+        Ok(via) => json_response(StatusCode::OK, &json!({"status":"submitted","via":via})),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyPress {
+    pane_id: String,
+    session_id: String,
+    keys: Vec<String>,
+}
+
+async fn keys(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let keys = match json_body::<KeyPress>(request).await {
+        Ok(keys) => keys,
+        Err(response) => return response,
+    };
+    if !valid_target(&keys.pane_id, &keys.session_id)
+        || crate::herdr::validate_keys(&keys.keys).is_err()
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "キーの名前を確認してください",
+        );
+    }
+    let _guard = console.input.lock().await;
+    match console
+        .herdr
+        .keys(&keys.pane_id, &keys.session_id, &keys.keys)
+        .await
+    {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status":"submitted"})),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    pane_id: String,
+    session_id: String,
+    text: String,
+    enter: bool,
+}
+
+async fn input(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let input = match json_body::<Input>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if !valid_target(&input.pane_id, &input.session_id)
+        || crate::herdr::validate_message(&input.text).is_err()
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "空の文字、32 KiB を超える文字、制御文字は送れません",
+        );
+    }
+    let _guard = console.input.lock().await;
+    match console
+        .herdr
+        .input(&input.pane_id, &input.session_id, &input.text, input.enter)
         .await
     {
         Ok(()) => json_response(StatusCode::OK, &json!({"status":"submitted"})),
@@ -480,7 +579,7 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
         anyhow::ensure!(
             matches!(
                 key.as_str(),
-                "pane" | "terminal" | "session" | "before" | "after" | "from" | "to"
+                "pane" | "terminal" | "session" | "before" | "after" | "from" | "to" | "format"
             ),
             "unknown query field"
         );
@@ -500,6 +599,7 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
         match key.as_str() {
             "pane" | "terminal" => anyhow::ensure!(value.len() <= 256, "target too long"),
             "session" => anyhow::ensure!(value.len() <= 4096, "session too long"),
+            "format" => anyhow::ensure!(value.len() <= 16, "format too long"),
             "from" | "to" => anyhow::ensure!(
                 value.len() <= 20 && value.bytes().all(|byte| byte.is_ascii_digit()),
                 "row must be a number"

@@ -40,7 +40,7 @@ it("rejects a conversation from a replaced session", async () => {
 it("submits original text with the exact target session", async () => {
   const fetcher = vi
     .fn()
-    .mockResolvedValue(Response.json({ status: "submitted" }));
+    .mockResolvedValue(Response.json({ status: "submitted", via: "prompt" }));
   vi.stubGlobal("fetch", fetcher);
   await sendMessage("pane/α", "s", "  原文\n次の行  ");
   expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({

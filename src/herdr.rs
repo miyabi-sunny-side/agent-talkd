@@ -17,6 +17,9 @@ use tokio::{
 
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCREEN_BYTES: usize = 256 * 1024;
+/// Colour escapes multiply a screen's size; keep the bound proportional.
+const MAX_ANSI_SCREEN_BYTES: usize = 1024 * 1024;
+const MAX_KEYS: usize = 32;
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Herdr returns at most this many rows from its recent scrollback sources.
 const RECENT_ROWS: u64 = 1000;
@@ -83,6 +86,31 @@ pub struct Screen {
     /// Unix epoch milliseconds at completion of the pane read.
     pub captured_at: u64,
     pub format: &'static str,
+}
+
+/// How a letter reached the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Herdr's agent prompt.
+    Prompt,
+    /// Terminal input with Enter, because Herdr refused to prompt a blocked agent.
+    Input,
+}
+
+/// Screen text as plain text, or with Herdr's colour escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Ansi,
+}
+impl Format {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Ansi => "ansi",
+        }
+    }
 }
 
 /// Which rendered terminal rows to read. Rows count from the oldest retained row.
@@ -206,12 +234,19 @@ impl Herdr {
         pane: &str,
         expected_terminal: &str,
         expected_session: Option<&str>,
+        format: Format,
     ) -> Result<Screen> {
         validate_identity(expected_terminal, expected_session)?;
         let before = self.get(pane).await?;
         validate_screen_session(&before, expected_terminal, expected_session)?;
-        let text = self.read(pane, json!({"source":"visible"})).await?;
-        if text.len() > MAX_SCREEN_BYTES {
+        let text = self
+            .read(pane, json!({"source":"visible","format":format.name()}))
+            .await?;
+        let limit = match format {
+            Format::Text => MAX_SCREEN_BYTES,
+            Format::Ansi => MAX_ANSI_SCREEN_BYTES,
+        };
+        if text.len() > limit {
             return Err(error("unavailable", "Herdr screen is too large"));
         }
         let captured_at = now_millis()?;
@@ -223,7 +258,7 @@ impl Herdr {
             session_id: Some(after.session_id),
             text,
             captured_at,
-            format: "text",
+            format: format.name(),
         })
     }
 
@@ -369,7 +404,9 @@ impl Herdr {
 
     async fn read(&self, pane: &str, mut params: Value) -> Result<String> {
         params["pane_id"] = json!(pane);
-        params["format"] = json!("text");
+        if params.get("format").is_none() {
+            params["format"] = json!("text");
+        }
         let result = self.call("pane.read", params, false).await?;
         result["read"]["text"]
             .as_str()
@@ -380,18 +417,30 @@ impl Herdr {
     /// A failed prompt acknowledgement is indeterminate and must never be retried automatically.
     /// # Errors
     /// Rejects changed sessions, invalid text, Herdr refusals, and failed acknowledgements.
-    pub async fn send(&self, pane: &str, expected_session: &str, text: &str) -> Result<()> {
+    pub async fn send(&self, pane: &str, expected_session: &str, text: &str) -> Result<Delivery> {
         validate_message(text)?;
         let agent = self.get(pane).await?;
         validate_destination(&agent, expected_session)?;
-        // Herdr resolves the live agent of this pane and refuses input it cannot accept.
-        let response = self
+        // Herdr resolves the live agent of this pane. It refuses a blocked agent before
+        // writing anything, so the same text can then be typed and entered exactly once.
+        let response = match self
             .call(
                 "agent.prompt",
                 json!({"target":agent.pane_id,"text":text}),
                 true,
             )
-            .await?;
+            .await
+        {
+            Err(err) if is_code(&err, "blocked") => {
+                self.write(
+                    "pane.send_input",
+                    json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
+                )
+                .await?;
+                return Ok(Delivery::Input);
+            }
+            response => response?,
+        };
         if response["type"] != "agent_prompted"
             || response["agent"]["terminal_id"] != agent.terminal_id
         {
@@ -400,7 +449,53 @@ impl Herdr {
                 "Herdr did not acknowledge input to the selected terminal",
             ));
         }
-        Ok(())
+        Ok(Delivery::Prompt)
+    }
+
+    /// Press keys in the pane, in any agent state.
+    /// # Errors
+    /// Rejects changed sessions, invalid key lists, and failed acknowledgements.
+    pub async fn keys(&self, pane: &str, expected_session: &str, keys: &[String]) -> Result<()> {
+        validate_keys(keys)?;
+        let agent = self.get(pane).await?;
+        validate_destination(&agent, expected_session)?;
+        self.write(
+            "pane.send_keys",
+            json!({"pane_id":agent.pane_id,"keys":keys}),
+        )
+        .await
+    }
+
+    /// Type text into the pane, optionally followed by Enter, in any agent state.
+    /// # Errors
+    /// Rejects changed sessions, invalid text, and failed acknowledgements.
+    pub async fn input(
+        &self,
+        pane: &str,
+        expected_session: &str,
+        text: &str,
+        enter: bool,
+    ) -> Result<()> {
+        validate_message(text)?;
+        let agent = self.get(pane).await?;
+        validate_destination(&agent, expected_session)?;
+        if enter {
+            self.write(
+                "pane.send_input",
+                json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
+            )
+            .await
+        } else {
+            self.write(
+                "pane.send_text",
+                json!({"pane_id":agent.pane_id,"text":text}),
+            )
+            .await
+        }
+    }
+
+    async fn write(&self, method: &str, params: Value) -> Result<()> {
+        self.call(method, params, true).await.map(drop)
     }
 
     async fn call(&self, method: &str, params: Value, mutating: bool) -> Result<Value> {
@@ -470,6 +565,28 @@ fn api_error(err: &Value, mutating: bool) -> anyhow::Error {
             .as_str()
             .unwrap_or("Herdr rejected the request"),
     )
+}
+
+fn is_code(err: &anyhow::Error, code: &str) -> bool {
+    err.downcast_ref::<RemoteError>()
+        .is_some_and(|err| err.code == code)
+}
+
+/// # Errors
+/// Rejects empty, oversized, or non-printable key lists. Herdr interprets the names.
+pub fn validate_keys(keys: &[String]) -> Result<()> {
+    if keys.is_empty()
+        || keys.len() > MAX_KEYS
+        || keys.iter().any(|key| {
+            key.is_empty() || key.len() > 32 || !key.bytes().all(|b| b.is_ascii_graphic())
+        })
+    {
+        return Err(error(
+            "invalid_input",
+            "Keys must be 1 to 32 names without spaces or control characters",
+        ));
+    }
+    Ok(())
 }
 
 fn now_millis() -> Result<u64> {
@@ -833,7 +950,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_prompts_a_changed_occupant_and_reports_herdr_refusals() {
+    async fn never_prompts_a_changed_occupant() {
         for (key, value, pane, reason, prompts) in [
             (
                 "terminal_id",
@@ -850,7 +967,6 @@ mod tests {
                 "session_changed",
                 0,
             ),
-            ("agent_status", json!("blocked"), "w1:p2", "blocked", 1),
         ] {
             let fixture = support::HerdrFixture::new(&row());
             fixture.update(|state| {
@@ -866,6 +982,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_agent_receives_the_letter_as_terminal_input() {
+        let mut value = row();
+        value["agent_status"] = json!("blocked");
+        let fixture = support::HerdrFixture::new(&value);
+        let herdr = Herdr::new(fixture.socket());
+        let expected = parse_agent(&row()).unwrap().session_id;
+        let via = herdr
+            .send("w1:p2", &expected, "はい\n続けて")
+            .await
+            .unwrap();
+        assert_eq!(via, Delivery::Input);
+        let methods: Vec<Value> = fixture.calls().into_iter().map(|c| c[0].clone()).collect();
+        assert_eq!(
+            methods,
+            ["agent.get", "agent.prompt", "pane.send_input"],
+            "Herdr refused the prompt before writing, so input is sent once"
+        );
+        assert_eq!(
+            fixture.calls()[2][1],
+            json!({"pane_id":"w1:p2","text":"はい\n続けて","keys":["enter"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_and_text_reach_the_pane_whatever_the_state() {
+        for status in ["blocked", "working", "unknown"] {
+            let mut value = row();
+            value["agent_status"] = json!(status);
+            value["launch_pending"] = json!(true);
+            let fixture = support::HerdrFixture::new(&value);
+            let herdr = Herdr::new(fixture.socket());
+            let expected = parse_agent(&row()).unwrap().session_id;
+            let keys = vec!["down".to_owned(), "enter".to_owned()];
+            herdr.keys("w1:p2", &expected, &keys).await.unwrap();
+            herdr.input("w1:p2", &expected, "y", false).await.unwrap();
+            herdr.input("w1:p2", &expected, "続き", true).await.unwrap();
+            let calls: Vec<Value> = fixture
+                .calls()
+                .into_iter()
+                .filter(|c| c[0] != "agent.get")
+                .collect();
+            assert_eq!(
+                calls,
+                [
+                    json!(["pane.send_keys", {"pane_id":"w1:p2","keys":["down","enter"]}]),
+                    json!(["pane.send_text", {"pane_id":"w1:p2","text":"y"}]),
+                    json!(["pane.send_input", {"pane_id":"w1:p2","text":"続き","keys":["enter"]}]),
+                ],
+                "{status}"
+            );
+            let other = parse_agent(&json!({"pane_id":"w1:p2","terminal_id":"other","workspace_id":"w1","agent":"codex"})).unwrap();
+            assert_eq!(
+                code(
+                    &herdr
+                        .keys("w1:p2", &other.session_id, &keys)
+                        .await
+                        .unwrap_err()
+                ),
+                "session_changed",
+                "{status}: another occupant receives no keys"
+            );
+        }
+    }
+
+    #[test]
+    fn key_names_are_bounded_and_left_to_herdr_to_interpret() {
+        for keys in [
+            vec!["enter"],
+            vec!["ctrl+c"],
+            vec!["shift+tab", "f1", "alt+x"],
+        ] {
+            let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+            validate_keys(&keys).unwrap();
+        }
+        for keys in [vec![], vec![""], vec!["two words"], vec!["\u{1b}"]] {
+            let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+            assert!(validate_keys(&keys).is_err(), "{keys:?}");
+        }
+        assert!(validate_keys(&vec!["a".to_owned(); 33]).is_err());
+    }
+
+    #[tokio::test]
     async fn failed_acknowledgements_are_bounded_and_never_retried() {
         for mode in [
             "timeout",
@@ -873,7 +1071,6 @@ mod tests {
             "invalid-json",
             "closed",
             "wrong-terminal",
-            "blocked",
         ] {
             let fixture = support::HerdrFixture::new(&row());
             fixture.update(|state| state["mode"] = json!(mode));
@@ -881,15 +1078,7 @@ mod tests {
             let expected = parse_agent(&row()).unwrap().session_id;
             let started = std::time::Instant::now();
             let error = herdr.send("w1:p2", &expected, "text").await.unwrap_err();
-            assert_eq!(
-                code(&error),
-                if mode == "blocked" {
-                    "blocked"
-                } else {
-                    "delivery_unknown"
-                },
-                "{mode}: {error}"
-            );
+            assert_eq!(code(&error), "delivery_unknown", "{mode}: {error}");
             assert!(started.elapsed() < Duration::from_secs(7));
             assert_eq!(fixture.prompts().len(), 1, "{mode}");
         }

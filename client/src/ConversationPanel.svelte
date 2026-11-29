@@ -326,7 +326,7 @@
     result = "送信中です…";
     failed = false;
     try {
-      await sendMessage(target.pane, target.session, body);
+      const via = await sendMessage(target.pane, target.session, body);
       if (draft === body) {
         draft = "";
         try {
@@ -337,10 +337,15 @@
         }
       }
       if (!imageFailed) imageStatus = "";
-      result =
+      result = `${
+        via === "input"
+          ? "承認待ちのため、端末へ文字と Enter として入力しました。"
+          : "送信を受け付けました。Herdr の入力受付を確認しました。"
+      }${
         target.conversation === "native"
-          ? "送信を受け付けました。Herdr の入力受付を確認しました。進捗・完了は会話の報告で確認できます。"
-          : "送信を受け付けました。Herdr の入力受付を確認しました。進捗・完了は会話の端末出力で確認できます。";
+          ? "進捗・完了は会話の報告で確認できます。"
+          : "進捗・完了は会話の端末出力で確認できます。"
+      }`;
       if (target.conversation === "native") void refresh();
       else void terminalLog?.poll();
     } catch (error) {

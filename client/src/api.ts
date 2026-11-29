@@ -123,17 +123,45 @@ export async function fetchConversation(
     invalid();
   return body as unknown as Conversation;
 }
+async function write(path: string, body: object): Promise<unknown> {
+  const result = await request(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!record(result) || result.status !== "submitted") invalid();
+  return result;
+}
+/** Send a letter. Herdr prompts the agent, or it is typed with Enter when the agent is blocked. */
 export async function sendMessage(
   pane_id: string,
   session_id: string,
   body: string,
+): Promise<"prompt" | "input"> {
+  const result = (await write("/api/messages", {
+    pane_id,
+    session_id,
+    body,
+  })) as Record<string, unknown>;
+  if (result.via !== "prompt" && result.via !== "input") invalid();
+  return result.via;
+}
+/** Press named keys (`enter`, `down`, `ctrl+c` …) in the terminal. */
+export async function sendKeys(
+  pane_id: string,
+  session_id: string,
+  keys: string[],
 ): Promise<void> {
-  const result = await request("/api/messages", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pane_id, session_id, body }),
-  });
-  if (!record(result) || result.status !== "submitted") invalid();
+  await write("/api/keys", { pane_id, session_id, keys });
+}
+/** Type text into the terminal, optionally followed by Enter. */
+export async function typeText(
+  pane_id: string,
+  session_id: string,
+  text: string,
+  enter: boolean,
+): Promise<void> {
+  await write("/api/input", { pane_id, session_id, text, enter });
 }
 /** Store an image briefly on the server; returns the absolute path agents can read. */
 export async function uploadImage(
@@ -179,7 +207,7 @@ export interface ScreenCapture {
   session_id: string | null;
   text: string;
   captured_at: number;
-  format: "text";
+  format: "text" | "ansi";
 }
 export async function fetchScreen(
   pane: string,
@@ -187,7 +215,7 @@ export async function fetchScreen(
   session: string | null,
   signal?: AbortSignal,
 ): Promise<ScreenCapture> {
-  const query = new URLSearchParams({ pane, terminal });
+  const query = new URLSearchParams({ pane, terminal, format: "ansi" });
   if (session) query.set("session", session);
   const body = await request(`/api/screen?${query}`, { signal });
   if (
@@ -197,7 +225,7 @@ export async function fetchScreen(
     !nullable(body.session_id) ||
     (session !== null && body.session_id !== session) ||
     typeof body.text !== "string" ||
-    body.format !== "text" ||
+    body.format !== "ansi" ||
     typeof body.captured_at !== "number" ||
     !Number.isFinite(body.captured_at) ||
     body.captured_at <= 0 ||

@@ -191,6 +191,7 @@ fn respond(state: &mut Value, request: &Value) -> Reply {
             _ => ok(id, &json!({"type":"agent_prompted","agent":row})),
         },
         "pane.get" => ok(id, &pane_info(state, &row)),
+        "pane.send_keys" | "pane.send_text" | "pane.send_input" => ok(id, &json!({"type":"ok"})),
         "pane.scroll" => {
             let rows = rows(state);
             let max = rows.len().max(VIEWPORT_ROWS) - VIEWPORT_ROWS;

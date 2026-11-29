@@ -18,7 +18,7 @@ beforeEach(() => {
   sessionStorage.clear();
   fetcher = vi.fn(async (path: string) =>
     path === "/api/messages"
-      ? Response.json({ status: "submitted" })
+      ? Response.json({ status: "submitted", via: "prompt" })
       : Response.json({
           pane_id: "w:p",
           session_id: "s",
@@ -123,7 +123,7 @@ it("does not clear edits made while sending", async () => {
   await fireEvent.input(screen.getByRole("textbox"), {
     target: { value: "次の下書き" },
   });
-  resolve(Response.json({ status: "submitted" }));
+  resolve(Response.json({ status: "submitted", via: "prompt" }));
   await screen.findByText(/送信を受け付けました/);
   await waitFor(() =>
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
@@ -219,7 +219,7 @@ it("keeps a newly edited draft when an earlier unmounted sender finishes", async
     connected: true,
   });
   await compose("戻って編集した下書き");
-  resolve(Response.json({ status: "submitted" }));
+  resolve(Response.json({ status: "submitted", via: "prompt" }));
   await new Promise((r) => setTimeout(r, 0));
   second.unmount();
   render(ConversationPanel, { agent, available: true, connected: true });
@@ -306,7 +306,7 @@ it("uploads a picked image, inserts its path on its own line and sends only on �
     path.startsWith("/api/images")
       ? Response.json({ path: imagePath })
       : path === "/api/messages"
-        ? Response.json({ status: "submitted" })
+        ? Response.json({ status: "submitted", via: "prompt" })
         : history(),
   );
   render(ConversationPanel, { agent, available: true, connected: true });
@@ -459,4 +459,29 @@ it("delivers a late upload to the same session opened again", async () => {
   await compose("戻って編集");
   resolve(Response.json({ path: imagePath }));
   await waitFor(() => expect(body()).toBe(`戻って編集\n${imagePath}\n`));
+});
+it("tells when a blocked agent received the letter as typed input", async () => {
+  fetcher.mockImplementation(async (path: string) =>
+    path === "/api/messages"
+      ? Response.json({ status: "submitted", via: "input" })
+      : Response.json({
+          pane_id: "w:p",
+          session_id: "s",
+          messages: [],
+          truncated: false,
+          older_cursor: null,
+          next_cursor: "cursor-1",
+          has_more: false,
+        }),
+  );
+  render(ConversationPanel, {
+    agent: { ...agent, status: "blocked" },
+    available: true,
+    connected: true,
+  });
+  await compose("はい");
+  await fireEvent.click(screen.getByRole("button", { name: "送信" }));
+  await screen.findByText(
+    /承認待ちのため、端末へ文字と Enter として入力しました/,
+  );
 });

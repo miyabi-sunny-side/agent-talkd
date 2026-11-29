@@ -1063,6 +1063,65 @@ main.detail-view {
 .screen-panel pre.stale {
   border-top: 2px solid var(--busy);
 }
+/* Terminal input: one scrollable row of keys, then free text or key names. */
+.screen-keys {
+  display: flex;
+  gap: 6px;
+  padding: 6px 12px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+}
+.key-button {
+  min-width: 44px;
+  min-height: 44px;
+  flex: 0 0 auto;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  color: var(--on-surface);
+  background: transparent;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  cursor: pointer;
+}
+.key-button:hover {
+  background: var(--accent-subtle);
+}
+/* Interrupting a working agent is kept apart from the answering keys. */
+.key-button.interrupt {
+  margin-left: 18px;
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.screen-input {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 8px;
+  flex-shrink: 0;
+}
+.screen-input input {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  color: var(--on-surface);
+  background: var(--surface);
+  font: inherit;
+}
+.screen-sent {
+  flex-basis: 100%;
+  min-height: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.screen-sent.failed {
+  color: var(--danger);
+}
+.screen-sent:empty {
+  display: none;
+}
 /* Herdr's terminal output as the conversation of a CLI without a native transcript. */
 .terminal-log {
   margin: 0;

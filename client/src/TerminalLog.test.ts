@@ -72,7 +72,7 @@ it("shows a terminal agent's replies in 会話 and points the sender there", asy
   };
   const fetcher = vi.fn(async (path: string) =>
     path === "/api/messages"
-      ? Response.json({ status: "submitted" })
+      ? Response.json({ status: "submitted", via: "prompt" })
       : rows(0, ["> 依頼", "返答の本文"], 1),
   );
   vi.stubGlobal("fetch", fetcher);
