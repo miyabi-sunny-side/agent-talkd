@@ -10,7 +10,8 @@ it("loads registered remote targets", async () => {
     harness: "codex",
     status: "busy",
     session_id: "s",
-    send_unavailable: null,
+    terminal_id: "t",
+    conversation: "native",
   };
   const fetcher = vi.fn().mockResolvedValue(Response.json({ agents: [agent] }));
   vi.stubGlobal("fetch", fetcher);

@@ -8,16 +8,32 @@
 |---|---|
 | health / version | `GET /api/hello` |
 | Herdr 内の対象一覧 | `GET /api/agents` |
-| 対象 CLI の会話 | `GET /api/conversation?pane=<pane>&session=<session_id>` |
+| 対象 CLI の会話（native 履歴） | `GET /api/conversation?pane=<pane>&session=<session_id>` |
 | 会話の前後ページ | 同 URL に `before=<cursor>` または `after=<cursor>`（排他） |
+| 対象の端末の出力 | `GET /api/terminal?pane=<pane>&terminal=<terminal_id>&session=<session_id>`（任意で `from=<row>` または `to=<row>`） |
 | 閲覧専用の現在画面 | `GET /api/screen?pane=<pane>&terminal=<terminal_id>`（任意で `session=<session_id>`） |
 | 原文メッセージ入力 | `POST /api/messages` |
 | 手紙に添える画像の一時保存 | `POST /api/images?pane=<pane>&session=<session_id>` |
 
+## 対象の一覧
+
+`GET /api/agents` は Herdr が agent として返す全ての相手を返します。各項目の `session_id` は Herdr の端末 ID と agent の種類から作る識別子で、送信・取得の宛先確認に使います。
+`conversation` は返答の読み先です。`native` は `GET /api/conversation`（Codex・Claude Code で履歴の所在が Herdr に報告されている場合）、`terminal` は `GET /api/terminal` で読みます。`terminal` の相手に `/api/conversation` を呼ぶと `terminal_conversation`（409）を返します。
+`status` は Herdr の状態をそのまま返します。
+
+## 端末の出力
+
+Herdr が描画した端末の行を返します。行番号は Herdr が保持する最も古い行を0とします。
+応答は`start`（`rows[0]`の行番号）、`rows`（行の文字列）、`live`（表示中の画面の先頭行。これより前の行は変わりません）、`captured_at`です。
+
+- 指定なし: 直近の最大1000行。
+- `from=<row>`: その行から末尾まで。追記の取得に使います。1000行より離れている・行番号が合わない場合は直近を返すため、`start`で確認します。
+- `to=<row>`: その行の手前の最大1000行。直近1000行より前は、pane の表示位置を一時的に動かして読み、元の位置へ戻します。
+
 ## 現在の画面
 
 画面取得は最大256 KiBです。取得前後の端末・セッションの一致を確認します。
-応答の識別子は`pane_id`、`terminal_id`、`session_id`（未登録なら`null`）です。
+応答の識別子は`pane_id`、`terminal_id`、`session_id`です。
 表示内容は`text`、形式は`format: "text"`、取得時刻は`captured_at`（epoch milliseconds）に入ります。
 
 ## メッセージの送信
@@ -28,7 +44,7 @@
 {"pane_id":"w1:p3","session_id":"一覧の識別子","body":"原文"}
 ```
 
-本文は最大 32 KiB、空白だけの本文と改行・タブ以外の制御文字を拒否します。成功応答は `{"status":"submitted"}`。エラーは `{"error":{"code":"...","message":"..."}}` です。CORS を開放せず、異なる Origin と cross-site fetch を拒否します。
+本文は最大 32 KiB、空白だけの本文と改行・タブ以外の制御文字を拒否します。成功応答は `{"status":"submitted"}`。エラーは `{"error":{"code":"...","message":"..."}}` です。相手が入れ替わった場合は `session_changed`、Herdr が承認待ちを理由に断った場合は `blocked`（409、Herdr の理由を `message` に含む）です。CORS を開放せず、異なる Origin と cross-site fetch を拒否します。
 
 ## 画像の一時保存
 

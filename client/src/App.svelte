@@ -1,12 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import {
-    fetchAgents,
-    errorReason,
-    unavailableReason,
-    statusLabel,
-    type Agent,
-  } from "./api";
+  import { fetchAgents, errorReason, statusLabel, type Agent } from "./api";
   import { currentRoute, navigate, onPopstate, type Route } from "./router";
   import ConversationPanel from "./ConversationPanel.svelte";
   import ThemeModal from "./ThemeModal.svelte";
@@ -300,9 +294,7 @@
                     onclick={() => openAgent(agent)}
                     ><span>{agent.name}</span><small
                       >{agent.harness} · {statusLabel(agent.status)}</small
-                    >{#if unavailableReason(agent)}<small
-                        >{unavailableReason(agent)}</small
-                      >{/if}</button
+                    ></button
                   >{/each}
               </div>
             </li>{/each}

@@ -1,8 +1,9 @@
 use std::{
     env,
+    ffi::OsString,
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU16,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
@@ -11,6 +12,7 @@ use tracing::level_filters::LevelFilter;
 pub struct Config {
     pub http_addr: SocketAddr,
     pub home: PathBuf,
+    pub herdr_socket: PathBuf,
     pub log_level: LevelFilter,
 }
 
@@ -21,6 +23,11 @@ impl Config {
         let http_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
         Ok(Self {
             http_addr,
+            herdr_socket: herdr_socket(
+                &home,
+                env::var_os("HERDR_SOCKET_PATH"),
+                env::var_os("HERDR_SESSION"),
+            ),
             home,
             log_level: match env::var("LOG_LEVEL").as_deref() {
                 Ok("off") => LevelFilter::OFF,
@@ -31,6 +38,20 @@ impl Config {
                 _ => LevelFilter::INFO,
             },
         })
+    }
+}
+
+/// Herdr's documented socket precedence after the CLI-only `--session` flag:
+/// `HERDR_SOCKET_PATH`, then `HERDR_SESSION`, then the default session.
+fn herdr_socket(home: &Path, socket: Option<OsString>, session: Option<OsString>) -> PathBuf {
+    let config = home.join(".config/herdr");
+    match (
+        socket.filter(|s| !s.is_empty()),
+        session.filter(|s| !s.is_empty()),
+    ) {
+        (Some(socket), _) => socket.into(),
+        (None, Some(session)) => config.join("sessions").join(session).join("herdr.sock"),
+        (None, None) => config.join("herdr.sock"),
     }
 }
 
@@ -54,6 +75,28 @@ fn parse_port(value: Result<String, env::VarError>) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn herdr_socket_follows_the_documented_precedence() {
+        let home = std::path::Path::new("/home/user");
+        assert_eq!(
+            herdr_socket(home, None, None),
+            PathBuf::from("/home/user/.config/herdr/herdr.sock")
+        );
+        assert_eq!(
+            herdr_socket(home, None, Some("work".into())),
+            PathBuf::from("/home/user/.config/herdr/sessions/work/herdr.sock")
+        );
+        assert_eq!(
+            herdr_socket(home, Some("/run/h.sock".into()), Some("work".into())),
+            PathBuf::from("/run/h.sock")
+        );
+        assert_eq!(
+            herdr_socket(home, Some("".into()), Some("".into())),
+            PathBuf::from("/home/user/.config/herdr/herdr.sock"),
+            "empty variables are unset"
+        );
+    }
 
     #[test]
     fn port_defaults_only_when_absent_and_accepts_the_full_range() {

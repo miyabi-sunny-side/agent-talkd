@@ -1063,6 +1063,20 @@ main.detail-view {
 .screen-panel pre.stale {
   border-top: 2px solid var(--busy);
 }
+/* Herdr's terminal output as the conversation of a CLI without a native transcript. */
+.terminal-log {
+  margin: 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 8;
+  background: var(--terminal-bg);
+  color: var(--terminal-fg);
+  font:
+    12px/1.5 "SFMono-Regular",
+    Consolas,
+    monospace;
+}
 .conversation-list > li {
   min-width: 0;
 }
@@ -1120,7 +1134,8 @@ main.detail-view {
   font-size: 15px;
 }
 @media (max-width: 400px) {
-  .screen-panel pre {
+  .screen-panel pre,
+  .terminal-log {
     font-size: 11px;
   }
   .history-controls {

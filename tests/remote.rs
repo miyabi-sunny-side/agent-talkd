@@ -79,7 +79,7 @@ fn raw(
     )
 }
 
-fn start(fixture: &support::CliFixture, home: &std::path::Path) -> (Process, u16) {
+fn start(fixture: &support::HerdrFixture, home: &std::path::Path) -> (Process, u16) {
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("reserve a free local port")
@@ -88,17 +88,9 @@ fn start(fixture: &support::CliFixture, home: &std::path::Path) -> (Process, u16
         Command::new(env!("CARGO_BIN_EXE_agent-talk"))
             .arg("daemon")
             .env("HOME", home)
-            .env(
-                "PATH",
-                std::env::join_paths(
-                    std::iter::once(fixture.directory.path().to_path_buf()).chain(
-                        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-                    ),
-                )
-                .expect("PATH entries contain no separator"),
-            )
+            .env("HERDR_SOCKET_PATH", fixture.socket())
+            .env("HERDR_SESSION", "ignored-when-a-socket-is-given")
             .env_remove("AGENT_TALK_HERDR_SOCKET")
-            .env_remove("HERDR_SOCKET_PATH")
             .env("PORT", port.to_string())
             .env("AGENT_TALK_HTTP_ADDR", "invalid-legacy-address")
             .stdout(Stdio::null())
@@ -129,7 +121,7 @@ fn verified_session_lifecycle(pane: &str) {
     let encoded_pane = pane.replace(':', "%3A");
     let directory = tempfile::tempdir().expect("create HOME directory");
     let row = json!({"pane_id":pane,"terminal_id":"terminal-1","workspace_id":workspace,"agent":"codex","agent_status":"working","agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"}});
-    let fixture = support::CliFixture::new(&row);
+    let fixture = support::HerdrFixture::new(&row);
     let mut numeric_row = row.clone();
     numeric_row["pane_id"] = json!("w10:p1");
     numeric_row["workspace_id"] = json!("w10");
@@ -294,7 +286,7 @@ fn verified_session_lifecycle(pane: &str) {
     assert_eq!(
         request(port, "POST", "/api/messages", Some(&body), "").1["error"]["code"],
         "blocked",
-        "{pane}: blocked agent receives no input"
+        "{pane}: Herdr's refusal of a blocked agent is reported"
     );
     let screen_path =
         format!("/api/screen?pane={encoded_pane}&terminal=terminal-1&session={token}");
@@ -310,7 +302,7 @@ fn verified_session_lifecycle(pane: &str) {
         "{pane}: screen[\"terminal_id\"]"
     );
     assert_eq!(
-        screen["text"], "確認してください\n[許可] [拒否]",
+        screen["text"], "確認してください\n[許可] [拒否]\n",
         "{pane}: screen[\"text\"]"
     );
     assert_eq!(screen["format"], "text", "{pane}: screen[\"format\"]");
@@ -320,7 +312,7 @@ fn verified_session_lifecycle(pane: &str) {
             .is_some_and(|at| at > 1_700_000_000_000),
         "{pane}: screen has a millisecond capture time: {screen}"
     );
-    for suffix in ["&pane=w1:p3", "&other=x", "&before=x"] {
+    for suffix in ["&pane=w1:p3", "&other=x", "&before=x", "&from=1"] {
         assert_eq!(
             request(port, "GET", &format!("{screen_path}{suffix}"), None, "").0,
             400,
@@ -336,14 +328,13 @@ fn verified_session_lifecycle(pane: &str) {
     for (mode, expected) in [
         ("oversized", 503),
         ("restart", 409),
-        ("ended", 409),
         ("terminal-restart", 409),
     ] {
         fixture.update(|state| {
-            state["row"]["agent_session"] =
-                json!({"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"});
+            state["row"]["agent"] = json!("codex");
+            state["row"]["terminal_id"] = json!("terminal-1");
+            state["screen_mode"] = json!(mode);
         });
-        fixture.update(|state| state["screen_mode"] = json!(mode));
         let (status, failure) = request(port, "GET", terminal_path, None, "");
         assert_eq!(status, expected, "{mode}: {failure}");
         assert!(
@@ -352,43 +343,27 @@ fn verified_session_lifecycle(pane: &str) {
         );
     }
     fixture.update(|state| {
-        state["row"]["agent_session"] =
-            json!({"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"});
+        state["screen_mode"] = json!("");
+        state["row"]["terminal_id"] = json!("terminal-1");
+        state["row"]["agent"] = json!("codex");
+        state["row"]["agent_status"] = json!("working");
+        state["row"]["agent_session"]["value"] = json!("session-b");
     });
-    fixture.update(|state| state["screen_mode"] = json!(""));
-    fixture.update(|state| state["row"]["terminal_id"] = json!("terminal-1"));
-    for harness in ["codex", "bash"] {
-        fixture.update(|state| state["row"]["agent"] = json!(harness));
-        fixture.update(|state| state["row"]["agent_session"] = Value::Null);
-        let (status, screen) = request(port, "GET", terminal_path, None, "");
-        assert_eq!(status, 200, "{harness}: {screen}");
-        assert_eq!(
-            screen["session_id"],
-            Value::Null,
-            "{harness}: unregistered session has no token"
-        );
-        assert_eq!(
-            screen["terminal_id"], "terminal-1",
-            "{harness}: screen keeps terminal identity"
-        );
-    }
+    assert_eq!(
+        request(port, "POST", "/api/messages", Some(&body), "").1,
+        json!({"status":"submitted"}),
+        "{pane}: a new native session of the same agent still receives letters"
+    );
     fixture.update(|state| state["row"]["terminal_id"] = json!("terminal-2"));
     assert_eq!(
         request(port, "GET", terminal_path, None, "").0,
         409,
         "{pane}: terminal change is a conflict"
     );
-    fixture.update(|state| state["row"]["terminal_id"] = json!("terminal-1"));
-    fixture.update(|state| state["row"]["agent"] = json!("codex"));
-    fixture.update(|state| {
-        state["row"]["agent_session"] =
-            json!({"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"});
-    });
-    fixture.update(|state| state["row"]["agent_session"]["value"] = json!("session-b"));
     assert_eq!(
         request(port, "POST", "/api/messages", Some(&body), "").1["error"]["code"],
         "session_changed",
-        "{pane}: changed session receives no input"
+        "{pane}: a restarted terminal receives no input"
     );
     assert_eq!(
         request(port, "GET", &path, None, "").0,
@@ -397,8 +372,8 @@ fn verified_session_lifecycle(pane: &str) {
     );
     assert_eq!(
         fixture.prompts().len(),
-        1,
-        "{pane}: only one prompt was sent"
+        3,
+        "{pane}: the first letter, Herdr's refused attempt and the new-session letter"
     );
     for path in [
         "/api/letters",
@@ -426,10 +401,112 @@ fn verified_session_lifecycle(pane: &str) {
 }
 
 #[test]
+fn any_agent_kind_receives_letters_and_its_replies_are_read_from_the_terminal() {
+    let directory = tempfile::tempdir().expect("create HOME directory");
+    let row = json!({"pane_id":"w1:p3","terminal_id":"terminal-agy","workspace_id":"w1","agent":"agy","agent_status":"working"});
+    let fixture = support::HerdrFixture::new(&row);
+    let grok = json!({"pane_id":"w1:p4","terminal_id":"terminal-grok","workspace_id":"w1","agent":"grok","agent_status":"unknown","launch_pending":true});
+    let claude = json!({"pane_id":"w1:p5","terminal_id":"terminal-claude","workspace_id":"w1","agent":"claude","agent_status":"idle","agent_session":null});
+    let rows: Vec<String> = (1..=1010).map(|n| format!("出力 {n}")).collect();
+    fixture.update(|state| {
+        state["extra_rows"] = json!([grok, claude]);
+        state["rows"] = json!(rows);
+    });
+    let (_process, port) = start(&fixture, directory.path());
+    let (status, agents) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "{agents}");
+    for (index, pane) in ["w1:p3", "w1:p4", "w1:p5"].into_iter().enumerate() {
+        let agent = &agents["agents"][index];
+        assert_eq!(agent["pane_id"], pane, "{agents}");
+        assert_eq!(agent["conversation"], "terminal", "{pane}: {agent}");
+        let token = agent["session_id"]
+            .as_str()
+            .expect("every agent has a token");
+        let body =
+            json!({"pane_id":pane,"session_id":token,"body":"一行目\n二行目 /tmp/image-a.png"});
+        assert_eq!(
+            request(port, "POST", "/api/messages", Some(&body), "").1,
+            json!({"status":"submitted"}),
+            "{pane} accepts a letter whatever its kind, state or registration"
+        );
+        assert_eq!(
+            fixture.prompts().last(),
+            Some(&json!({"target":pane,"text":body["body"]})),
+            "{pane}: the original text reaches the pane once"
+        );
+        let encoded = pane.replace(':', "%3A");
+        let (status, conversation) = request(
+            port,
+            "GET",
+            &format!("/api/conversation?pane={encoded}&session={token}"),
+            None,
+            "",
+        );
+        assert_eq!(
+            (status, &conversation["error"]["code"]),
+            (409, &json!("terminal_conversation")),
+            "{pane}: {conversation}"
+        );
+    }
+    let token = agents["agents"][0]["session_id"]
+        .as_str()
+        .expect("agy has a token");
+    let base = format!("/api/terminal?pane=w1%3Ap3&terminal=terminal-agy&session={token}");
+    let (status, latest) = request(port, "GET", &base, None, "");
+    assert_eq!(status, 200, "{latest}");
+    assert_eq!(
+        latest["start"], 10,
+        "the latest 1000 rows: {}",
+        latest["start"]
+    );
+    assert_eq!(latest["rows"][0], "出力 11", "rows are terminal text");
+    assert_eq!(latest["live"], 1006, "the 4-row viewport starts here");
+    let (status, older) = request(port, "GET", &format!("{base}&to=10"), None, "");
+    assert_eq!(status, 200, "{older}");
+    assert_eq!(
+        (&older["start"], &older["rows"][9]),
+        (&json!(0), &json!("出力 10")),
+        "older rows are read back"
+    );
+    let (status, tail) = request(port, "GET", &format!("{base}&from=1005"), None, "");
+    assert_eq!(status, 200, "{tail}");
+    assert_eq!(
+        tail["rows"],
+        json!([
+            "出力 1006",
+            "出力 1007",
+            "出力 1008",
+            "出力 1009",
+            "出力 1010"
+        ]),
+        "polling reads only the changing tail"
+    );
+    for suffix in ["&from=1&to=2", "&from=x", "&before=x", "&other=1"] {
+        assert_eq!(
+            request(port, "GET", &format!("{base}{suffix}"), None, "").0,
+            400,
+            "terminal query {suffix} is rejected"
+        );
+    }
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/terminal?pane=w1%3Ap3&terminal=terminal-agy&session=other",
+            None,
+            ""
+        )
+        .0,
+        409,
+        "another occupant's token reads nothing"
+    );
+}
+
+#[test]
 fn images_are_stored_briefly_for_the_verified_session_only() {
     let home = tempfile::tempdir().unwrap();
     let row = json!({"pane_id":"w1:p2","terminal_id":"terminal-1","workspace_id":"w1","agent":"codex","agent_status":"idle","agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"}});
-    let fixture = support::CliFixture::new(&row);
+    let fixture = support::HerdrFixture::new(&row);
     let (_process, port) = start(&fixture, home.path());
     let agents = request(port, "GET", "/api/agents", None, "").1;
     let token = agents["agents"][0]["session_id"]

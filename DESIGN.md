@@ -18,7 +18,8 @@ theme 3択・token・モーダル/メニュー規約は本書が正。
 既存の Tailscale / HTTPS 経路から Herdr 内の対象を選び、指示を原文で送り、
 同じ CLI session の返答・進捗・完了報告を読むための人間向け操作面。
 スマホで端末の記号・Shift/Ctrl 等を操作させず、帰宅後も同じ session で継続する。
-Codex / Claude Code を対象とし、その他の CLI は実際の adapter 対応状態を示す。
+Herdr が agent と認識する全ての CLI を対象とし、種類・登録・状態で宛先から外さない。
+返答は native 履歴が報告された CLI ではその履歴、それ以外は Herdr の端末出力で読む。
 
 視覚言語は既存の「墨と和紙」— 墨色の地、和紙色の文字、柿色の accent。
 48px app header、compact summary、session 単位カード、状態 border / 文字色、
@@ -67,7 +68,7 @@ view/selectedAgent を URL と別に持つ state にしない (単一情報源)�
 ## 3. Domain model
 
 - **agent**: Herdr の name / state / opaque pane_id / workspace label / location /
-  cwd / runtime。対応状態と送信できない理由は adapter の実データから表示する。
+  cwd / runtime。状態は Herdr の値を表示し、送信の失敗は Herdr が返した理由で示す。
 - **workspace**: 複数 agent をまとめる Herdr の作業領域。詳細主タイトルとタブの
   grouping に使用する。CLI session identity とは区別する。
 - **CLI session identity**: 実際の対話セッションを識別する値。送信宛先と履歴と
@@ -321,16 +322,15 @@ viewport 全幅。左右 gutter は詳細 `.detail-bar-primary` と共通 token�
 
 | 状態 | 可視説明と操作 |
 |---|---|
-| 未登録 / session 未特定 | 対象 session を特定できない理由を示し送信不可。draft 保持 |
-| unsupported | runtime 名と未対応を示し送信不可。閲覧可能なら履歴を表示 |
-| blocked | 承認待ち等の取得済み理由を示し送信不可。キー操作や迂回送信を促さない |
+| native 履歴なし | 会話の欄に端末出力を terminal token の地・等幅・折り返しで示し、明示操作で前の出力へ遡る。送信は他と同じ |
+| blocked | 承認待ちと表示する。手紙を Herdr が断った時は、その理由を送信結果に示し draft を保持 |
 | 終了 / 不在 | 退出を示し、取得済み報告と draft を保持。一覧へ戻れる |
 | 再起動 / identity 変更 | 別 session になったことを示し旧宛先への送信を止める。新しい対象は明示的に開き直す |
 | 接続切断 / 更新失敗 | 最新状態を確認できない説明と再試行。既存表示・draft を保持 |
 | busy | 稼働中と表示。追加指示の可否は adapter の capability に従う |
 
 送信不可の理由はボタン付近に常時読めるテキストで置き、disabled の色だけにしない。
-API が返す理由と一致させ、未知の状態を送信可能と推測しない。
+理由は宛先の入替・退出・切断など、送信先を確かめられない事実に限り、種類や状態で断らない。
 
 ### 7.8 Footer
 
@@ -401,9 +401,9 @@ maskable 版は通常版の描画を中心 (256,256) 基準で `scale(0.875)` �
 - 取得成功時刻を可視表示し、自動更新の開始時刻で上書きしない。loading / 空の画面 /
   初回失敗 + 再試行を区別する。更新失敗・切断・終了後は取得済み表示と成功時刻を
   残し、「古い表示」と理由を併記する。切替後の再取得前も現在確認済みとは表示しない。
-- 画面閲覧は会話履歴の取得成功・送信可否と独立する。native session 未登録 / unsupported / blocked でも、
+- 画面閲覧は会話の取得成功・送信の結果と独立する。CLI の種類・登録・状態に関わらず、
   Herdr の端末実体を特定できれば閲覧できる。API は pane + terminal identity を必須、
-  native CLI session identity を任意とし、native 登録を閲覧の必須条件にしない。
+  CLI session identity を任意とする。
 - pane + terminal identity と、指定した場合の CLI session identity を固定して取得する。
   対象変更後の遅延応答は混ぜない。固定した identity の変更では旧画面を古い表示と
   明示して停止し、新しい対象を明示的に開き直す。端末終了時も更新を止める。
@@ -431,6 +431,7 @@ maskable 版は通常版の描画を中心 (256,256) 基準で `scale(0.875)` �
 | 対象 | 周期 | 条件 |
 |---|---|---|
 | 選択 session の会話・報告 (`/api/conversation`) | 2s | `/agent` の会話表示中 + document visible。初回は直近、その後は前方差分 |
+| 選択 session の端末出力 (`/api/terminal`) | 2s | native 履歴の無い相手の会話表示中 + document visible。初回は直近、その後は変わり得る末尾だけ |
 | 選択端末のテキスト (Herdr `pane.read` 経由) | 2s | `/agent` の画面表示中 + document visible + 同じ生存 terminal identity。native 登録・送信可否は条件にしない |
 | registry (`/api/agents`) | 5s | 全 view で document visible (App level 単一 poller) |
 
@@ -537,8 +538,8 @@ maskable 版は通常版の描画を中心 (256,256) 基準で `scale(0.875)` �
 - 画像: 実ファイルの選択 → 実パスの追記 → 説明追記 → 送信、取消し、形式違い・超過・
   内容が画像でないファイル、通信・保存失敗と再試行、通信中の本文編集と宛先切替で、
   下書きが残り別宛先へパスが混ざらないことを Chromium + Playwright で確認する。
-  追記されたパスの実画像を専用の Codex / Claude Code セッションが読めることも確認する。
+  追記されたパスの実画像を専用の agent セッションが読めることも確認する。
   実スマホの写真 picker (HEIC の自動変換等) を未確認なら、その制約を分けて報告する。
-- 実ブラウザ経路で Codex と Claude Code の対象確認 → 原文指示 → 実 session 受信
-  → assistant 報告表示を確認する。追加指示と接続切断・終了時の表示も確認し、
+- 実ブラウザ経路で、native 履歴を読む CLI と端末出力を読む CLI のそれぞれについて、
+  対象確認 → 原文指示 → 実 session 受信 → 返答表示を確認する。追加指示と接続切断・終了時の表示も確認し、
   送信成功だけで実 session の処理・報告検証を代替しない。

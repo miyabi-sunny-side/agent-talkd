@@ -1,8 +1,7 @@
-//! Thin, bounded Herdr adapter. Session identity is checked immediately before input.
+//! Thin, bounded adapter for the Herdr socket API. Herdr identifiers are checked before input.
 use std::{
     fmt,
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,11 +9,17 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::Mutex,
+};
 
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCREEN_BYTES: usize = 256 * 1024;
-const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Herdr returns at most this many rows from its recent scrollback sources.
+const RECENT_ROWS: u64 = 1000;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug)]
@@ -44,6 +49,14 @@ pub struct AgentSession {
     pub value: String,
 }
 
+/// Where replies are read: the CLI's native transcript, or Herdr's terminal output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Native,
+    Terminal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub pane_id: String,
@@ -52,8 +65,9 @@ pub struct Agent {
     pub cwd: String,
     pub harness: String,
     pub status: String,
-    pub session_id: Option<String>,
-    pub send_unavailable: Option<String>,
+    /// Opaque identity of the agent occupying the terminal, derived from Herdr identifiers.
+    pub session_id: String,
+    pub conversation: Source,
     pub terminal_id: String,
     // Keep the native Herdr field name in the observation API.
     #[allow(clippy::struct_field_names)]
@@ -71,62 +85,93 @@ pub struct Screen {
     pub format: &'static str,
 }
 
-#[derive(Clone)]
+/// Which rendered terminal rows to read. Rows count from the oldest retained row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    /// The most recent rows Herdr returns.
+    Latest,
+    /// From this row to the bottom, for polling.
+    From(u64),
+    /// The page of rows that ends before this row, for reading back.
+    Before(u64),
+}
+
+#[derive(Debug, Serialize)]
+pub struct TerminalRows {
+    pub pane_id: String,
+    pub terminal_id: String,
+    pub session_id: String,
+    /// Row number of `rows[0]`.
+    pub start: u64,
+    pub rows: Vec<String>,
+    /// First row of the viewport; rows above it no longer change.
+    pub live: u64,
+    pub captured_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    offset: u64,
+    max_offset: u64,
+    viewport: u64,
+}
+impl Geometry {
+    fn parse(result: &Value) -> Result<Self> {
+        let scroll = &result["pane"]["scroll"];
+        let field = |key: &str| {
+            scroll[key]
+                .as_u64()
+                .with_context(|| format!("Herdr pane lacks scroll.{key}"))
+        };
+        Ok(Self {
+            offset: field("offset_from_bottom")?,
+            max_offset: field("max_offset_from_bottom")?,
+            viewport: field("viewport_rows")?,
+        })
+    }
+    const fn total(self) -> u64 {
+        self.max_offset + self.viewport
+    }
+}
+
 pub struct Herdr {
-    executable: PathBuf,
+    socket: PathBuf,
+    // Reading back moves the pane's shared scroll position; one reader at a time.
+    scrolling: Mutex<()>,
 }
 impl Herdr {
     #[must_use]
-    pub fn new(executable: PathBuf) -> Self {
-        Self { executable }
+    pub fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            scrolling: Mutex::new(()),
+        }
     }
 
     /// # Errors
-    /// Returns an error if Herdr cannot provide a valid agent snapshot.
+    /// Returns an error if Herdr cannot provide a valid session snapshot.
     pub async fn list(&self) -> Result<Vec<Agent>> {
-        tokio::time::timeout(Duration::from_secs(15), self.list_inner())
-            .await
-            .map_err(|_| error("unavailable", "Herdr agent snapshot timed out"))?
-    }
-
-    async fn list_inner(&self) -> Result<Vec<Agent>> {
-        let result = self.call_json(&["agent", "list"], false).await?;
-        let rows = result
-            .get("agents")
-            .and_then(Value::as_array)
-            .context("Herdr agent.list has no agents")?;
+        let result = self.call("session.snapshot", json!({}), false).await?;
+        let snapshot = &result["snapshot"];
+        let rows = snapshot["agents"]
+            .as_array()
+            .context("Herdr snapshot has no agents")?;
         if rows.len() > 256 {
             bail!("Herdr returned too many agents");
         }
-        let labels = self.call_json(&["workspace", "list"], false).await.ok();
-        let mut tabs = std::collections::BTreeMap::new();
-        for workspace in rows
-            .iter()
-            .filter_map(|row| row["workspace_id"].as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            if let Ok(result) = self
-                .call_json(&["tab", "list", "--workspace", workspace], false)
-                .await
-            {
-                tabs.insert(workspace, result);
-            }
-        }
         let mut agents = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut agent = self.describe(row).await?;
-            let tab = tabs
-                .get(agent.workspace.as_str())
-                .and_then(|result| result["tabs"].as_array())
+            let mut agent = parse_agent(row)?;
+            let tab = snapshot["tabs"]
+                .as_array()
                 .and_then(|tabs| tabs.iter().find(|tab| tab["tab_id"] == row["tab_id"]));
             agent.name = agent_name(row, tab);
             agents.push(agent);
         }
         distinguish_agent_names(&mut agents);
         for agent in &mut agents {
-            if let Some(label) = labels
-                .as_ref()
-                .and_then(|r| r["workspaces"].as_array())
+            if let Some(label) = snapshot["workspaces"]
+                .as_array()
                 .and_then(|ws| ws.iter().find(|w| w["workspace_id"] == agent.workspace))
                 .and_then(|w| w["label"].as_str())
                 .filter(|s| !s.is_empty())
@@ -141,31 +186,16 @@ impl Herdr {
     /// Returns an error for invalid, absent, or unreachable targets.
     pub async fn get(&self, pane: &str) -> Result<Agent> {
         validate_pane(pane)?;
-        let result = self.call_json(&["agent", "get", pane], false).await?;
+        let result = self
+            .call("agent.get", json!({"target":pane}), false)
+            .await?;
         let row = result
             .get("agent")
             .context("Herdr agent.get has no agent")?;
         if row["pane_id"].as_str() != Some(pane) {
             return Err(error("session_changed", "Herdr returned a different pane"));
         }
-        self.describe(row).await
-    }
-
-    async fn describe(&self, row: &Value) -> Result<Agent> {
-        let mut agent = parse_agent(row)?;
-        if agent.agent_session.is_some()
-            && agent.send_unavailable.as_deref() != Some("unregistered")
-            && matches!(agent.harness.as_str(), "codex" | "claude")
-        {
-            let process = self
-                .call_json(&["pane", "process-info", "--pane", &agent.pane_id], false)
-                .await;
-            match process.and_then(|v| process_identity(&v, &agent.pane_id, &agent.harness)) {
-                Ok(pid) => agent.session_id = Some(session_token(&agent, pid)),
-                Err(_) => agent.send_unavailable = Some("unavailable".into()),
-            }
-        }
-        Ok(agent)
+        parse_agent(row)
     }
 
     /// Read the visible terminal without accepting output from a changed session.
@@ -177,60 +207,190 @@ impl Herdr {
         expected_terminal: &str,
         expected_session: Option<&str>,
     ) -> Result<Screen> {
-        if expected_terminal.is_empty()
-            || expected_terminal.len() > 256
-            || expected_session.is_some_and(|session| session.is_empty() || session.len() > 4096)
-        {
-            return Err(error("invalid_input", "Invalid terminal or session ID"));
-        }
+        validate_identity(expected_terminal, expected_session)?;
         let before = self.get(pane).await?;
         validate_screen_session(&before, expected_terminal, expected_session)?;
-        // Herdr's read command emits plain UTF-8 text, not a JSON envelope.
-        let output = self
-            .call(
-                &[
-                    "pane", "read", pane, "--source", "visible", "--format", "text",
-                ],
-                false,
-                MAX_SCREEN_BYTES as u64,
-            )
-            .await?;
-        let text = String::from_utf8(output).context("Herdr screen is not UTF-8")?;
-        let captured_at = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-        let after = self.get(pane).await?;
-        validate_screen_session(&after, expected_terminal, expected_session)?;
-        if before.agent_session != after.agent_session
-            || before.session_id != after.session_id
-            || before.harness != after.harness
-        {
-            return Err(error(
-                "session_changed",
-                "The selected session changed while reading the screen",
-            ));
+        let text = self.read(pane, json!({"source":"visible"})).await?;
+        if text.len() > MAX_SCREEN_BYTES {
+            return Err(error("unavailable", "Herdr screen is too large"));
         }
+        let captured_at = now_millis()?;
+        let after = self.get(pane).await?;
+        validate_unchanged(&before, &after, expected_terminal, expected_session)?;
         Ok(Screen {
             pane_id: pane.into(),
             terminal_id: expected_terminal.into(),
-            session_id: after.session_id,
+            session_id: Some(after.session_id),
             text,
             captured_at,
             format: "text",
         })
     }
 
+    /// Read rendered terminal rows, so replies of any CLI can be read back.
+    /// # Errors
+    /// Rejects stale identities and panes whose output cannot be read consistently.
+    pub async fn terminal(
+        &self,
+        pane: &str,
+        expected_terminal: &str,
+        expected_session: &str,
+        rows: Rows,
+    ) -> Result<TerminalRows> {
+        validate_identity(expected_terminal, Some(expected_session))?;
+        let before = self.get(pane).await?;
+        validate_screen_session(&before, expected_terminal, Some(expected_session))?;
+        let (start, lines, geometry) = self.read_rows(pane, rows).await?;
+        let captured_at = now_millis()?;
+        let after = self.get(pane).await?;
+        validate_unchanged(&before, &after, expected_terminal, Some(expected_session))?;
+        Ok(TerminalRows {
+            pane_id: pane.into(),
+            terminal_id: expected_terminal.into(),
+            session_id: after.session_id,
+            start,
+            rows: lines,
+            live: geometry.max_offset,
+            captured_at,
+        })
+    }
+
+    async fn read_rows(&self, pane: &str, rows: Rows) -> Result<(u64, Vec<String>, Geometry)> {
+        // Output may arrive between measuring and reading; retry until both agree.
+        for _ in 0..3 {
+            let geometry = self.geometry(pane).await?;
+            let total = geometry.total();
+            let latest = total.min(RECENT_ROWS);
+            let (start, end) = match rows {
+                Rows::From(from) if from <= total && total - from <= RECENT_ROWS => (from, total),
+                Rows::Before(end) if end <= total && end > 0 => {
+                    (end.saturating_sub(RECENT_ROWS), end)
+                }
+                _ => (total - latest, total),
+            };
+            if start < total - latest {
+                return self.read_back(pane, start, end).await;
+            }
+            let count = total - start;
+            let text = self
+                .read(pane, json!({"source":"recent","lines":count}))
+                .await?;
+            if self.geometry(pane).await?.total() == total {
+                let mut lines = text_rows(&text, usize::try_from(count)?)?;
+                lines.truncate(usize::try_from(end - start)?);
+                return Ok((start, lines, geometry));
+            }
+        }
+        Err(error(
+            "cursor_changed",
+            "Terminal output changed while reading; try again",
+        ))
+    }
+
+    /// Rows older than Herdr's recent sources are only reachable through the viewport.
+    async fn read_back(
+        &self,
+        pane: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<(u64, Vec<String>, Geometry)> {
+        let _guard = self.scrolling.lock().await;
+        let original = self.geometry(pane).await?;
+        let mut collected = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut bottom = end;
+            let mut moved = 0;
+            while bottom > start {
+                let geometry = self.geometry(pane).await?;
+                let offset = geometry
+                    .total()
+                    .saturating_sub(bottom)
+                    .min(geometry.max_offset);
+                let shown = Geometry::parse(
+                    &self
+                        .call(
+                            "pane.scroll",
+                            json!({"pane_id":pane,"offset_from_bottom":offset}),
+                            false,
+                        )
+                        .await?,
+                )?;
+                if shown.total() != geometry.total() || shown.offset != offset {
+                    moved += 1;
+                    if moved > 3 {
+                        return Err(error(
+                            "cursor_changed",
+                            "Terminal output changed while reading back; try again",
+                        ));
+                    }
+                    continue;
+                }
+                let text = self.read(pane, json!({"source":"visible"})).await?;
+                let top = shown.total() - offset - shown.viewport;
+                let viewport = text_rows(&text, usize::try_from(shown.viewport)?)?;
+                let first = start.max(top);
+                let keep = viewport
+                    .into_iter()
+                    .skip(usize::try_from(first - top)?)
+                    .take(usize::try_from(bottom.min(top + shown.viewport) - first)?);
+                collected.splice(0..0, keep);
+                bottom = first;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        // Return the shared view to where its users left it, following new output.
+        let restored = self.geometry(pane).await.map(|now| {
+            if original.offset == 0 {
+                0
+            } else {
+                original.offset + now.total().saturating_sub(original.total())
+            }
+        });
+        if let Ok(offset) = restored {
+            self.call(
+                "pane.scroll",
+                json!({"pane_id":pane,"offset_from_bottom":offset}),
+                false,
+            )
+            .await?;
+        }
+        read.map_err(|_| error("unavailable", "Herdr terminal read timed out"))??;
+        Ok((start, collected, self.geometry(pane).await?))
+    }
+
+    async fn geometry(&self, pane: &str) -> Result<Geometry> {
+        Geometry::parse(
+            &self
+                .call("pane.get", json!({"pane_id":pane}), false)
+                .await?,
+        )
+    }
+
+    async fn read(&self, pane: &str, mut params: Value) -> Result<String> {
+        params["pane_id"] = json!(pane);
+        params["format"] = json!("text");
+        let result = self.call("pane.read", params, false).await?;
+        result["read"]["text"]
+            .as_str()
+            .map(str::to_owned)
+            .context("Herdr pane.read has no text")
+    }
+
     /// A failed prompt acknowledgement is indeterminate and must never be retried automatically.
     /// # Errors
-    /// Rejects changed sessions, unsafe states, invalid text, and failed delivery acknowledgements.
+    /// Rejects changed sessions, invalid text, Herdr refusals, and failed acknowledgements.
     pub async fn send(&self, pane: &str, expected_session: &str, text: &str) -> Result<()> {
         validate_message(text)?;
         let agent = self.get(pane).await?;
         validate_destination(&agent, expected_session)?;
-        // Herdr accepts pane IDs, not terminal UUIDs, and has no compare-and-prompt
-        // primitive. A process change between this check and input is not atomic.
-        // Herdr consumes TEXT as a fixed positional argument, including leading
-        // dashes. Its parser does not accept a separate `--` delimiter.
+        // Herdr resolves the live agent of this pane and refuses input it cannot accept.
         let response = self
-            .call_json(&["agent", "prompt", &agent.pane_id, text], true)
+            .call(
+                "agent.prompt",
+                json!({"target":agent.pane_id,"text":text}),
+                true,
+            )
             .await?;
         if response["type"] != "agent_prompted"
             || response["agent"]["terminal_id"] != agent.terminal_id
@@ -243,60 +403,50 @@ impl Herdr {
         Ok(())
     }
 
-    async fn call_json(&self, args: &[&str], mutating: bool) -> Result<Value> {
-        let output = self.call(args, mutating, MAX_RESPONSE_BYTES).await?;
-        let response: Value = serde_json::from_slice(&output)
-            .map_err(|_| error(failure_code(mutating), "Herdr CLI returned invalid JSON"))?;
-        if response.get("error").is_some() {
-            return Err(cli_error(&response, mutating));
+    async fn call(&self, method: &str, params: Value, mutating: bool) -> Result<Value> {
+        let mut stream = tokio::time::timeout(CALL_TIMEOUT, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| error("unavailable", "Herdr did not accept the connection"))?
+            .map_err(|err| {
+                error(
+                    "unavailable",
+                    format!(
+                        "Cannot connect to Herdr at {}: {err}",
+                        self.socket.display()
+                    ),
+                )
+            })?;
+        // Nothing reached Herdr until the request is written; failures after that are
+        // indeterminate for input and must never be retried.
+        let exchange = async {
+            let request = json!({"id":"agent-talk","method":method,"params":params});
+            stream.write_all(format!("{request}\n").as_bytes()).await?;
+            let mut line = Vec::new();
+            BufReader::new(stream)
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if line.len() as u64 > MAX_RESPONSE_BYTES {
+                bail!("Herdr response is too large");
+            }
+            if !line.ends_with(b"\n") {
+                bail!("Herdr closed the connection without a response");
+            }
+            Ok(line)
+        };
+        let line = tokio::time::timeout(CALL_TIMEOUT, exchange)
+            .await
+            .map_err(|_| error(failure_code(mutating), "Herdr API timed out"))?
+            .map_err(|err| error(failure_code(mutating), err.to_string()))?;
+        let response: Value = serde_json::from_slice(&line)
+            .map_err(|_| error(failure_code(mutating), "Herdr returned invalid JSON"))?;
+        if let Some(err) = response.get("error") {
+            return Err(api_error(err, mutating));
         }
         response
             .get("result")
             .cloned()
-            .ok_or_else(|| error(failure_code(mutating), "Herdr CLI response has no result"))
-    }
-
-    async fn call(&self, args: &[&str], mutating: bool, limit: u64) -> Result<Vec<u8>> {
-        tokio::time::timeout(CLI_TIMEOUT, self.execute(args, mutating, limit))
-            .await
-            .map_err(|_| error(failure_code(mutating), "Herdr CLI timed out"))?
-            .map_err(|err| {
-                if err.downcast_ref::<RemoteError>().is_some() {
-                    err
-                } else {
-                    error(failure_code(mutating), err.to_string())
-                }
-            })
-    }
-
-    async fn execute(&self, args: &[&str], mutating: bool, limit: u64) -> Result<Vec<u8>> {
-        // Herdr owns socket discovery. Pass arguments verbatim, with no shell,
-        // and kill the CLI on cancellation or timeout; never retry a prompt.
-        let mut child = Command::new(&self.executable)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Cannot start Herdr CLI (herdr must be on PATH)")?;
-        let stdout = child.stdout.take().context("Herdr CLI stdout is absent")?;
-        let stderr = child.stderr.take().context("Herdr CLI stderr is absent")?;
-        let (stdout, stderr, status) = tokio::try_join!(
-            read_bounded(stdout, limit),
-            read_bounded(stderr, 64 * 1024),
-            async { child.wait().await.context("Cannot wait for Herdr CLI") },
-        )?;
-        if !status.success() {
-            if let Ok(response) = serde_json::from_slice::<Value>(&stderr) {
-                return Err(cli_error(&response, mutating));
-            }
-            return Err(error(
-                failure_code(mutating),
-                format!("Herdr CLI exited with {status}"),
-            ));
-        }
-        Ok(stdout)
+            .ok_or_else(|| error(failure_code(mutating), "Herdr response has no result"))
     }
 }
 
@@ -308,8 +458,7 @@ const fn failure_code(mutating: bool) -> &'static str {
     }
 }
 
-fn cli_error(response: &Value, mutating: bool) -> anyhow::Error {
-    let err = &response["error"];
+fn api_error(err: &Value, mutating: bool) -> anyhow::Error {
     let code = match err["code"].as_str() {
         Some("agent_blocked") => "blocked",
         Some("agent_not_found" | "pane_not_found" | "target_not_found") => "unavailable",
@@ -319,17 +468,32 @@ fn cli_error(response: &Value, mutating: bool) -> anyhow::Error {
         code,
         err["message"]
             .as_str()
-            .unwrap_or("Herdr CLI rejected request"),
+            .unwrap_or("Herdr rejected the request"),
     )
 }
 
-async fn read_bounded(reader: impl tokio::io::AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut output).await?;
-    if output.len() as u64 > limit {
-        bail!("Herdr CLI output is too large");
+fn now_millis() -> Result<u64> {
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
+}
+
+/// Split Herdr read text into exactly `count` rows. Herdr omits trailing blank rows.
+fn text_rows(text: &str, count: usize) -> Result<Vec<String>> {
+    let mut rows: Vec<String> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .map(str::to_owned)
+        .collect();
+    if text.is_empty() {
+        rows.clear();
     }
-    Ok(output)
+    if rows.len() > count {
+        bail!("Herdr returned more rows than requested");
+    }
+    rows.resize(count, String::new());
+    Ok(rows)
 }
 
 fn validate_pane(pane: &str) -> Result<()> {
@@ -378,7 +542,7 @@ fn parse_agent(row: &Value) -> Result<Agent> {
     let harness = row["agent"].as_str().unwrap_or("").to_owned();
     let status = row["agent_status"]
         .as_str()
-        .filter(|s| matches!(*s, "idle" | "working" | "blocked" | "done"))
+        .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_owned();
     let agent_session: Option<AgentSession> = row
@@ -386,23 +550,14 @@ fn parse_agent(row: &Value) -> Result<Agent> {
         .filter(|v| !v.is_null())
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?;
-    let session_registered = agent_session.as_ref().is_some_and(|s| {
-        s.agent == harness && matches!(s.kind.as_str(), "id" | "path") && !s.value.is_empty()
-    });
-    let send_unavailable = if !matches!(harness.as_str(), "codex" | "claude") {
-        Some("unsupported")
-    } else if !session_registered {
-        Some("unregistered")
-    } else if status == "blocked" {
-        Some("blocked")
-    } else if status == "unknown" || row["launch_pending"] == true {
-        Some("unknown")
-    } else {
-        None
-    }
-    .map(str::to_owned);
+    // A native transcript is read only where the CLI reported which one it writes.
+    let transcript = crate::history::transcript_root(&harness).is_some()
+        && agent_session.as_ref().is_some_and(|s| {
+            s.agent == harness && matches!(s.kind.as_str(), "id" | "path") && !s.value.is_empty()
+        });
     Ok(Agent {
-        pane_id: pane_id.clone(),
+        session_id: session_token(&terminal_id, &harness),
+        pane_id,
         terminal_id,
         name: agent_name(row, None),
         workspace: required("workspace_id")?,
@@ -413,8 +568,11 @@ fn parse_agent(row: &Value) -> Result<Agent> {
             .into(),
         harness,
         status,
-        session_id: None,
-        send_unavailable,
+        conversation: if transcript {
+            Source::Native
+        } else {
+            Source::Terminal
+        },
         agent_session,
     })
 }
@@ -478,10 +636,18 @@ fn agent_name(row: &Value, tab: Option<&Value>) -> String {
     number.map_or_else(|| base.into(), |number| format!("{base} · タブ {number}"))
 }
 
-fn validate_screen_session(agent: &Agent, terminal: &str, session: Option<&str>) -> Result<()> {
-    if agent.terminal_id != terminal
-        || session.is_some_and(|session| agent.session_id.as_deref() != Some(session))
+fn validate_identity(terminal: &str, session: Option<&str>) -> Result<()> {
+    if terminal.is_empty()
+        || terminal.len() > 256
+        || session.is_some_and(|session| session.is_empty() || session.len() > 4096)
     {
+        return Err(error("invalid_input", "Invalid terminal or session ID"));
+    }
+    Ok(())
+}
+
+fn validate_screen_session(agent: &Agent, terminal: &str, session: Option<&str>) -> Result<()> {
+    if agent.terminal_id != terminal || session.is_some_and(|session| agent.session_id != session) {
         return Err(error(
             "session_changed",
             "The selected session ended or restarted; refresh the target",
@@ -490,64 +656,35 @@ fn validate_screen_session(agent: &Agent, terminal: &str, session: Option<&str>)
     Ok(())
 }
 
-fn process_identity(result: &Value, pane: &str, harness: &str) -> Result<u64> {
-    let info = &result["process_info"];
-    if result["type"] != "pane_process_info" || info["pane_id"] != pane {
-        bail!("Unexpected process info");
+fn validate_unchanged(
+    before: &Agent,
+    after: &Agent,
+    terminal: &str,
+    session: Option<&str>,
+) -> Result<()> {
+    validate_screen_session(after, terminal, session)?;
+    if before.session_id != after.session_id {
+        return Err(error(
+            "session_changed",
+            "The selected session changed while reading the screen",
+        ));
     }
-    let processes = info["foreground_processes"]
-        .as_array()
-        .context("No foreground processes")?;
-    let mut candidates = Vec::new();
-    for p in processes {
-        let pid = p["pid"]
-            .as_u64()
-            .filter(|p| *p > 0 && i32::try_from(*p).is_ok())
-            .context("Invalid process PID")?;
-        let name = p["name"].as_str().context("Missing process name")?;
-        if name == harness || (harness == "claude" && name == "claude-code") {
-            candidates.push(pid);
-        }
-    }
-    if candidates.len() != 1 {
-        bail!("Agent foreground process is absent or ambiguous");
-    }
-    Ok(candidates[0])
+    Ok(())
 }
 
-fn session_token(agent: &Agent, pid: u64) -> String {
-    let value = json!([agent.terminal_id, agent.harness, agent.agent_session, pid]);
+/// Herdr identifies the occupant of a pane by its terminal and the agent kind running there.
+fn session_token(terminal: &str, harness: &str) -> String {
+    let value = json!([terminal, harness]);
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 /// # Errors
-/// Rejects stale session identities and states that cannot accept input.
+/// Rejects stale session identities.
 pub fn validate_destination(agent: &Agent, expected: &str) -> Result<()> {
-    if agent.session_id.is_some()
-        && (expected.is_empty() || agent.session_id.as_deref() != Some(expected))
-    {
+    if agent.session_id != expected {
         return Err(error(
             "session_changed",
             "The selected session ended or restarted; refresh the target",
-        ));
-    }
-    if let Some(reason) = &agent.send_unavailable {
-        let code = match reason.as_str() {
-            "blocked" => "blocked",
-            "unknown" => "unknown",
-            "unsupported" => "unsupported",
-            "unregistered" => "unregistered",
-            _ => "unavailable",
-        };
-        return Err(error(
-            code,
-            format!("Target cannot receive input: {reason}"),
-        ));
-    }
-    if agent.session_id.is_none() {
-        return Err(error(
-            "unregistered",
-            "Native session information is absent",
         ));
     }
     Ok(())
@@ -561,47 +698,60 @@ mod support;
 mod tests {
     use super::*;
     fn row() -> Value {
-        json!({"pane_id":"w1:p2","terminal_id":"stable-terminal","workspace_id":"w1","agent":"codex","agent_status":"working","interactive_ready":true,"agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"}})
+        json!({"pane_id":"w1:p2","terminal_id":"stable-terminal","workspace_id":"w1","agent":"codex","agent_status":"working","agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"}})
+    }
+    fn code(error: &anyhow::Error) -> &'static str {
+        error
+            .downcast_ref::<RemoteError>()
+            .unwrap_or_else(|| panic!("not a remote error: {error:#}"))
+            .code
     }
     #[test]
-    fn refuses_restart_and_blocked_without_treating_working_as_absent() {
-        let mut agent = parse_agent(&row()).unwrap();
-        let token = session_token(&agent, 123);
-        agent.session_id = Some(token.clone());
-        validate_destination(&agent, &token).unwrap();
-        agent.session_id = Some(session_token(&agent, 124));
-        assert_eq!(
-            validate_destination(&agent, &token)
-                .unwrap_err()
-                .downcast_ref::<RemoteError>()
-                .unwrap()
-                .code,
-            "session_changed"
-        );
-        agent.session_id = Some(token.clone());
-        agent.send_unavailable = Some("blocked".into());
-        assert_eq!(
-            validate_destination(&agent, &token)
-                .unwrap_err()
-                .downcast_ref::<RemoteError>()
-                .unwrap()
-                .code,
-            "blocked"
-        );
-    }
-    #[test]
-    fn unknown_or_missing_session_never_becomes_sendable() {
+    fn identity_follows_the_terminal_and_agent_kind_only() {
+        let agent = parse_agent(&row()).unwrap();
+        validate_destination(&agent, &agent.session_id).unwrap();
         let mut value = row();
-        value["agent_status"] = json!("new-state");
+        value["agent_session"]["value"] = json!("session-b");
+        value["agent_status"] = json!("blocked");
         assert_eq!(
-            parse_agent(&value).unwrap().send_unavailable.as_deref(),
-            Some("unknown")
+            parse_agent(&value).unwrap().session_id,
+            agent.session_id,
+            "native session and state are not part of the identity"
         );
-        value["agent_session"] = Value::Null;
-        assert_eq!(
-            parse_agent(&value).unwrap().send_unavailable.as_deref(),
-            Some("unregistered")
-        );
+        for (key, other) in [("terminal_id", "terminal-2"), ("agent", "claude")] {
+            let mut value = row();
+            value[key] = json!(other);
+            let changed = parse_agent(&value).unwrap();
+            assert_eq!(
+                code(&validate_destination(&changed, &agent.session_id).unwrap_err()),
+                "session_changed",
+                "{key}"
+            );
+        }
+    }
+    #[test]
+    fn every_agent_kind_is_a_destination_and_reads_native_history_only_when_reported() {
+        for (harness, session, expected) in [
+            ("codex", true, Source::Native),
+            ("claude", true, Source::Native),
+            ("codex", false, Source::Terminal),
+            ("agy", false, Source::Terminal),
+            ("grok", false, Source::Terminal),
+            ("agy", true, Source::Terminal),
+        ] {
+            let mut value = row();
+            value["agent"] = json!(harness);
+            value["agent_session"] = if session {
+                json!({"source":format!("herdr:{harness}"),"agent":harness,"kind":"id","value":"s"})
+            } else {
+                Value::Null
+            };
+            value["agent_status"] = json!("new-herdr-state");
+            let agent = parse_agent(&value).unwrap();
+            assert_eq!(agent.conversation, expected, "{harness} {session}");
+            assert_eq!(agent.status, "new-herdr-state", "Herdr's state is kept");
+            validate_destination(&agent, &agent.session_id).unwrap();
+        }
     }
     #[test]
     fn rejects_control_sequences_but_preserves_message_text() {
@@ -662,31 +812,19 @@ mod tests {
     }
 
     #[test]
-    fn malformed_processes_are_not_silently_dropped() {
-        let value = json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p2","foreground_processes":[{"name":"codex","pid":23},{"name":"codex"}]}});
-        assert!(process_identity(&value, "w1:p2", "codex").is_err());
-    }
-    #[test]
-    fn absent_native_session_has_explicit_reason() {
-        let mut value = row();
-        value["agent_session"] = Value::Null;
-        let agent = parse_agent(&value).unwrap();
-        assert_eq!(
-            validate_destination(&agent, "old-token")
-                .unwrap_err()
-                .downcast_ref::<RemoteError>()
-                .unwrap()
-                .code,
-            "unregistered"
-        );
+    fn read_text_becomes_exact_rows_with_trailing_blank_rows_restored() {
+        assert_eq!(text_rows("a\n\nb\n", 5).unwrap(), ["a", "", "b", "", ""]);
+        assert_eq!(text_rows("", 2).unwrap(), ["", ""]);
+        assert_eq!(text_rows("a\nb", 2).unwrap(), ["a", "b"]);
+        assert!(text_rows("a\nb\nc\n", 2).is_err());
     }
 
     #[tokio::test]
     async fn sends_verbatim_only_after_live_identity_check() {
-        let fixture = support::CliFixture::new(&row());
-        let herdr = Herdr::new(fixture.executable());
+        let fixture = support::HerdrFixture::new(&row());
+        let herdr = Herdr::new(fixture.socket());
         let text = "--wait\n原文 $(echo untouched) `literal` ";
-        let expected = session_token(&parse_agent(&row()).unwrap(), 123);
+        let expected = parse_agent(&row()).unwrap().session_id;
         herdr.send("w1:p2", &expected, text).await.unwrap();
         assert_eq!(
             fixture.prompts(),
@@ -695,45 +833,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_calls_prompt_after_restart_blocked_or_wrong_pane() {
-        for (status, pid, pane, reason) in [
-            ("working", 124, "w1:p2", "session_changed"),
-            ("blocked", 123, "w1:p2", "blocked"),
-            ("working", 123, "w1:p9", "session_changed"),
+    async fn never_prompts_a_changed_occupant_and_reports_herdr_refusals() {
+        for (key, value, pane, reason, prompts) in [
+            (
+                "terminal_id",
+                json!("terminal-2"),
+                "w1:p2",
+                "session_changed",
+                0,
+            ),
+            ("agent", json!("claude"), "w1:p2", "session_changed", 0),
+            (
+                "agent_status",
+                json!("working"),
+                "w1:p9",
+                "session_changed",
+                0,
+            ),
+            ("agent_status", json!("blocked"), "w1:p2", "blocked", 1),
         ] {
-            let fixture = support::CliFixture::new(&row());
+            let fixture = support::HerdrFixture::new(&row());
             fixture.update(|state| {
-                state["row"]["agent_status"] = json!(status);
+                state["row"][key] = value;
                 state["get_pane_id"] = json!(pane);
-                state["pid"] = json!(pid);
             });
-            let herdr = Herdr::new(fixture.executable());
-            let expected = session_token(&parse_agent(&row()).unwrap(), 123);
+            let herdr = Herdr::new(fixture.socket());
+            let expected = parse_agent(&row()).unwrap().session_id;
             let error = herdr.send("w1:p2", &expected, "text").await.unwrap_err();
-            assert_eq!(error.downcast_ref::<RemoteError>().unwrap().code, reason);
-            assert!(fixture.prompts().is_empty());
+            assert_eq!(code(&error), reason, "{key}");
+            assert_eq!(fixture.prompts().len(), prompts, "{key}");
         }
     }
 
     #[tokio::test]
-    async fn failed_cli_acknowledgements_are_bounded_and_never_retried() {
+    async fn failed_acknowledgements_are_bounded_and_never_retried() {
         for mode in [
             "timeout",
             "oversized",
-            "stderr-flood",
             "invalid-json",
-            "exit-failure",
+            "closed",
             "wrong-terminal",
             "blocked",
         ] {
-            let fixture = support::CliFixture::new(&row());
+            let fixture = support::HerdrFixture::new(&row());
             fixture.update(|state| state["mode"] = json!(mode));
-            let herdr = Herdr::new(fixture.executable());
-            let expected = session_token(&parse_agent(&row()).unwrap(), 123);
+            let herdr = Herdr::new(fixture.socket());
+            let expected = parse_agent(&row()).unwrap().session_id;
             let started = std::time::Instant::now();
             let error = herdr.send("w1:p2", &expected, "text").await.unwrap_err();
             assert_eq!(
-                error.downcast_ref::<RemoteError>().unwrap().code,
+                code(&error),
                 if mode == "blocked" {
                     "blocked"
                 } else {
@@ -745,6 +894,62 @@ mod tests {
             assert_eq!(fixture.prompts().len(), 1, "{mode}");
         }
     }
+
+    #[tokio::test]
+    async fn an_absent_herdr_receives_nothing_and_is_not_indeterminate() {
+        let directory = tempfile::tempdir().unwrap();
+        let herdr = Herdr::new(directory.path().join("missing.sock"));
+        let expected = parse_agent(&row()).unwrap().session_id;
+        let error = herdr.send("w1:p2", &expected, "text").await.unwrap_err();
+        assert_eq!(code(&error), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn terminal_rows_poll_recent_output_and_read_back_beyond_it() {
+        let mut value = row();
+        value["agent"] = json!("agy");
+        value["agent_session"] = Value::Null;
+        let fixture = support::HerdrFixture::new(&value);
+        let rows: Vec<String> = (0..1203).map(|n| format!("row {n}")).collect();
+        fixture.update(|state| {
+            state["rows"] = json!(rows);
+            state["offset"] = json!(7);
+        });
+        let herdr = Herdr::new(fixture.socket());
+        let agent = parse_agent(&value).unwrap();
+        let read = |rows| herdr.terminal("w1:p2", "stable-terminal", &agent.session_id, rows);
+        let latest = read(Rows::Latest).await.unwrap();
+        assert_eq!((latest.start, latest.rows.len()), (203, 1000));
+        assert_eq!(latest.rows[0], "row 203");
+        assert_eq!(latest.live, 1199, "the 4-row viewport starts here");
+        let tail = read(Rows::From(1198)).await.unwrap();
+        assert_eq!((tail.start, tail.rows.as_slice()), (1198, &rows[1198..]));
+        let older = read(Rows::Before(203)).await.unwrap();
+        assert_eq!((older.start, older.rows.as_slice()), (0, &rows[..203]));
+        assert_eq!(
+            fixture.state()["offset"],
+            7,
+            "reading back restores the pane's scroll position"
+        );
+        let behind = read(Rows::From(5)).await.unwrap();
+        assert_eq!(
+            behind.start, 203,
+            "a far stale cursor restarts at the latest rows"
+        );
+        let other = support::HerdrFixture::new(&row());
+        let herdr = Herdr::new(other.socket());
+        assert_eq!(
+            code(
+                &herdr
+                    .terminal("w1:p2", "stable-terminal", &agent.session_id, Rows::Latest)
+                    .await
+                    .unwrap_err()
+            ),
+            "session_changed",
+            "a token of another occupant reads nothing"
+        );
+    }
+
     #[test]
     fn display_name_prefers_registered_name_then_custom_tab_then_directory_and_tab() {
         let mut value = row();

@@ -7,6 +7,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { appendPath, imageProblem, IMAGE_TYPES } from "./image";
   import ScreenPanel from "./ScreenPanel.svelte";
+  import TerminalLog from "./TerminalLog.svelte";
   import Markdown from "./Markdown.svelte";
   import { appendMessages, formatTimestamp } from "./conversation";
   import {
@@ -14,7 +15,6 @@
     sendMessage,
     uploadImage,
     errorReason,
-    unavailableReason,
     statusLabel,
     type Agent,
     type Message,
@@ -31,6 +31,7 @@
     session: agent.session_id,
     name: agent.name,
     harness: agent.harness,
+    conversation: agent.conversation,
   }));
   const draftKey = `agent-talkd:draft:${JSON.stringify([target.pane, target.session])}`;
   function loadDraft() {
@@ -64,10 +65,13 @@
   let imageStatus = $state("");
   let imageFailed = $state(false);
   let retryFile = $state<File | null>(null);
+  let terminalLog = $state<ReturnType<typeof TerminalLog>>();
+  let logStatus = $state("");
+  let logBehind = $state(false);
   let fileInput: HTMLInputElement;
   let textarea: HTMLTextAreaElement;
   let tab: HTMLButtonElement;
-  let viewport: HTMLElement;
+  let viewport: HTMLElement = $state(null!);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   let fetching = false;
@@ -84,7 +88,7 @@
         ? "対象は退出しました。報告と下書きは保持しています。"
         : !connected
           ? "接続が切れています。最新の対象状態を確認できるまで送信できません。"
-          : unavailableReason(agent),
+          : "",
   );
   $effect(() => {
     try {
@@ -106,7 +110,7 @@
     if (
       disposed ||
       view !== "conversation" ||
-      !target.session ||
+      target.conversation !== "native" ||
       changed ||
       !available ||
       (cursorChanged && mode !== "latest")
@@ -334,8 +338,11 @@
       }
       if (!imageFailed) imageStatus = "";
       result =
-        "送信を受け付けました。Herdr の入力受付を確認しました。進捗・完了は会話の報告で確認できます。";
-      void refresh();
+        target.conversation === "native"
+          ? "送信を受け付けました。Herdr の入力受付を確認しました。進捗・完了は会話の報告で確認できます。"
+          : "送信を受け付けました。Herdr の入力受付を確認しました。進捗・完了は会話の端末出力で確認できます。";
+      if (target.conversation === "native") void refresh();
+      else void terminalLog?.poll();
     } catch (error) {
       failed = true;
       const uncertain =
@@ -372,7 +379,13 @@
         onclick={() => switchView("screen")}>画面</button
       >
     </nav>
-    {#if view === "conversation"}
+    {#if view === "conversation" && target.conversation === "terminal"}
+      <output aria-live="polite">{logStatus}</output>
+      {#if logBehind}<button
+          class="quiet-button"
+          onclick={() => terminalLog?.latest()}>最新へ戻る</button
+        >{/if}
+    {:else if view === "conversation"}
       <output aria-live="polite"
         >{historyError
           ? `会話を更新できません: ${historyError}`
@@ -399,15 +412,7 @@
         >{/if}
     {/if}
   </div>
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable conversation needs keyboard scrolling.) -->
-  <section
-    class="conversation-panel"
-    hidden={view !== "conversation"}
-    aria-label="会話・報告"
-    bind:this={viewport}
-    onscroll={trackScroll}
-    tabindex="0"
-  >
+  {#snippet heading()}
     <div class="conversation-meta">
       <span>{target.name} · {target.harness}</span><span
         >{statusLabel(agent.status)}</span
@@ -415,55 +420,75 @@
     </div>
     <p class="conversation-cwd">{agent.cwd}</p>
     {#if blocked}<p class="availability" role="status">{blocked}</p>{/if}
-    {#if !target.session}<p class="panel-note">
-        対象セッションを特定できないため、会話を表示できません。
-      </p>
-    {:else if !loaded && !historyError}<div
-        class="panel-state"
-        aria-busy="true"
-      >
-        <span class="brush-loader"></span>
-        <p>直近の会話を読み込んでいます</p>
-      </div>
-    {:else if loaded && messages.length === 0}<p class="panel-note">
-        この範囲に表示できる会話・報告はありません。
-      </p>{/if}
-    {#if loaded}<p class="conversation-cwd">
-        {olderCursor
-          ? "古い会話はページごとに表示します。"
-          : "会話の先頭です。"}
-      </p>{/if}
-    {#if olderCursor}<button
-        class="quiet-button history-page"
-        disabled={paging || cursorChanged}
-        onclick={() => refresh("older")}>古い会話</button
-      >{/if}
-    {#if truncated}<p class="panel-note">
-        大きすぎる記録や読み取れない記録の一部を省いています。
-      </p>{/if}
-    <ol class="conversation-list">
-      {#each messages as message (message.id)}
-        {@const timestamp = formatTimestamp(message.timestamp)}
-        <li data-message-id={message.id} class:user={message.role === "user"}>
-          <div class="message-meta">
-            <strong
-              >{message.role === "user" ? "あなた" : "エージェント"}</strong
-            >{#if timestamp}<time datetime={message.timestamp ?? undefined}
-                >{timestamp}</time
-              >{/if}
-          </div>
-          {#if message.role === "assistant"}<Markdown
-              text={message.text}
-            />{:else}<p>{message.text}</p>{/if}
-        </li>
-      {/each}
-    </ol>
-    {#if detached}<button
-        class="quiet-button history-page"
-        disabled={paging || cursorChanged}
-        onclick={() => refresh("newer")}>新しい会話</button
-      >{/if}
-  </section>
+  {/snippet}
+  {#if target.conversation === "terminal"}
+    <TerminalLog
+      bind:this={terminalLog}
+      bind:status={logStatus}
+      bind:behind={logBehind}
+      pane={target.pane}
+      terminal={target.terminal}
+      session={target.session}
+      active={view === "conversation"}
+      {available}
+      {connected}
+      changed={screenChanged}>{@render heading()}</TerminalLog
+    >
+  {:else}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable conversation needs keyboard scrolling.) -->
+    <section
+      class="conversation-panel"
+      hidden={view !== "conversation"}
+      aria-label="会話・報告"
+      bind:this={viewport}
+      onscroll={trackScroll}
+      tabindex="0"
+    >
+      {@render heading()}
+      {#if !loaded && !historyError}<div class="panel-state" aria-busy="true">
+          <span class="brush-loader"></span>
+          <p>直近の会話を読み込んでいます</p>
+        </div>
+      {:else if loaded && messages.length === 0}<p class="panel-note">
+          この範囲に表示できる会話・報告はありません。
+        </p>{/if}
+      {#if loaded}<p class="conversation-cwd">
+          {olderCursor
+            ? "古い会話はページごとに表示します。"
+            : "会話の先頭です。"}
+        </p>{/if}
+      {#if olderCursor}<button
+          class="quiet-button history-page"
+          disabled={paging || cursorChanged}
+          onclick={() => refresh("older")}>古い会話</button
+        >{/if}
+      {#if truncated}<p class="panel-note">
+          大きすぎる記録や読み取れない記録の一部を省いています。
+        </p>{/if}
+      <ol class="conversation-list">
+        {#each messages as message (message.id)}
+          {@const timestamp = formatTimestamp(message.timestamp)}
+          <li data-message-id={message.id} class:user={message.role === "user"}>
+            <div class="message-meta">
+              <strong
+                >{message.role === "user" ? "あなた" : "エージェント"}</strong
+              >{#if timestamp}<time datetime={message.timestamp ?? undefined}
+                  >{timestamp}</time
+                >{/if}
+            </div>
+            {#if message.role === "assistant"}<Markdown
+                text={message.text}
+              />{:else}<p>{message.text}</p>{/if}
+          </li>
+        {/each}
+      </ol>
+      {#if detached}<button
+          class="quiet-button history-page"
+          disabled={paging || cursorChanged}
+          onclick={() => refresh("newer")}>新しい会話</button
+        >{/if}
+    </section>
+  {/if}
   <ScreenPanel
     pane={target.pane}
     terminal={target.terminal}

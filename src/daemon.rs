@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{net::TcpListener, sync::Mutex};
 
-use crate::{config::Config, herdr::Herdr, history, images};
+use crate::{
+    config::Config,
+    herdr::{Herdr, Rows},
+    history, images,
+};
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
@@ -40,7 +44,7 @@ pub async fn run(config: Config) -> Result<()> {
         .await
         .context("cannot bind HTTP listener")?;
     let console = Arc::new(Console {
-        herdr: Herdr::new("herdr".into()),
+        herdr: Herdr::new(config.herdr_socket),
         images: images::directory(&config.home),
         home: config.home,
         input: Mutex::new(()),
@@ -96,6 +100,7 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
             Err(error) => adapter_error(&error),
         },
         (&Method::GET, "/api/screen") => screen(&console, request.uri().query()).await,
+        (&Method::GET, "/api/terminal") => terminal(&console, request.uri().query()).await,
         (&Method::GET, "/api/conversation") => conversation(&console, request.uri().query()).await,
         (&Method::POST, "/api/messages") => submit(&console, request).await,
         (&Method::POST, "/api/images") => upload(&console, request).await,
@@ -146,6 +151,40 @@ async fn screen(console: &Console, query: Option<&str>) -> HttpResponse {
     }
 }
 
+async fn terminal(console: &Console, query: Option<&str>) -> HttpResponse {
+    let invalid = || {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "宛先・端末・セッションを指定してください",
+        )
+    };
+    let Ok(query) = parse_query(query.unwrap_or_default()) else {
+        return invalid();
+    };
+    let (Some(pane), Some(terminal), Some(session)) = (
+        query.get("pane"),
+        query.get("terminal"),
+        query.get("session"),
+    ) else {
+        return invalid();
+    };
+    let row = |key: &str| query.get(key).map(|value| value.parse::<u64>());
+    let rows = match (row("from"), row("to")) {
+        (None, None) => Rows::Latest,
+        (Some(Ok(from)), None) => Rows::From(from),
+        (None, Some(Ok(to))) => Rows::Before(to),
+        _ => return invalid(),
+    };
+    if query.contains_key("before") || query.contains_key("after") {
+        return invalid();
+    }
+    match console.herdr.terminal(pane, terminal, session, rows).await {
+        Ok(rows) => json_response(StatusCode::OK, &rows),
+        Err(error) => adapter_error(&error),
+    }
+}
+
 async fn conversation(console: &Console, query: Option<&str>) -> HttpResponse {
     let Ok(query) = parse_query(query.unwrap_or_default()) else {
         return error_response(
@@ -154,7 +193,10 @@ async fn conversation(console: &Console, query: Option<&str>) -> HttpResponse {
             "宛先とセッションを指定してください",
         );
     };
-    if query.contains_key("terminal") {
+    if ["terminal", "from", "to"]
+        .iter()
+        .any(|key| query.contains_key(*key))
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_query",
@@ -307,7 +349,7 @@ async fn verified_agent(
         .get(pane)
         .await
         .map_err(|error| adapter_error(&error))?;
-    if agent.session_id.as_deref() != Some(session.as_str()) {
+    if agent.session_id != *session {
         return Err(error_response(
             StatusCode::CONFLICT,
             "session_changed",
@@ -415,8 +457,13 @@ fn adapter_error(error: &anyhow::Error) -> HttpResponse {
             (error.code, error.message.as_str())
         });
     let status = match code {
-        "cursor_changed" | "session_changed" | "blocked" | "unknown" | "unregistered"
-        | "unsupported" => StatusCode::CONFLICT,
+        "cursor_changed"
+        | "session_changed"
+        | "blocked"
+        | "unknown"
+        | "unregistered"
+        | "unsupported"
+        | "terminal_conversation" => StatusCode::CONFLICT,
         "not_found" => StatusCode::NOT_FOUND,
         "invalid_cursor" | "invalid_input" => StatusCode::BAD_REQUEST,
         _ => StatusCode::SERVICE_UNAVAILABLE,
@@ -433,7 +480,7 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
         anyhow::ensure!(
             matches!(
                 key.as_str(),
-                "pane" | "terminal" | "session" | "before" | "after"
+                "pane" | "terminal" | "session" | "before" | "after" | "from" | "to"
             ),
             "unknown query field"
         );
@@ -443,7 +490,9 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
         );
     }
     anyhow::ensure!(
-        !(fields.contains_key("before") && fields.contains_key("after")),
+        [("before", "after"), ("from", "to")]
+            .iter()
+            .all(|(a, b)| !(fields.contains_key(*a) && fields.contains_key(*b))),
         "conflicting cursors"
     );
     for (key, value) in &fields {
@@ -451,6 +500,10 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
         match key.as_str() {
             "pane" | "terminal" => anyhow::ensure!(value.len() <= 256, "target too long"),
             "session" => anyhow::ensure!(value.len() <= 4096, "session too long"),
+            "from" | "to" => anyhow::ensure!(
+                value.len() <= 20 && value.bytes().all(|byte| byte.is_ascii_digit()),
+                "row must be a number"
+            ),
             _ => history::validate_cursor(value)?,
         }
     }

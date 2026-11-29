@@ -1,13 +1,15 @@
 export interface Agent {
   pane_id: string;
-  terminal_id?: string;
+  terminal_id: string;
   name: string;
   workspace: string;
   cwd: string;
   harness: string;
   status: string;
-  session_id: string | null;
-  send_unavailable: string | null;
+  /** Opaque identity of the agent occupying the terminal. */
+  session_id: string;
+  /** Where replies are read: the CLI's native transcript or Herdr's terminal output. */
+  conversation: "native" | "terminal";
 }
 export interface Message {
   id: string;
@@ -76,11 +78,17 @@ export async function fetchAgents(): Promise<Agent[]> {
     !body.agents.every(
       (a) =>
         record(a) &&
-        ["pane_id", "name", "workspace", "cwd", "harness", "status"].every(
-          (k) => typeof a[k] === "string",
-        ) &&
-        nullable(a.session_id) &&
-        nullable(a.send_unavailable),
+        [
+          "pane_id",
+          "terminal_id",
+          "name",
+          "workspace",
+          "cwd",
+          "harness",
+          "status",
+          "session_id",
+        ].every((k) => typeof a[k] === "string") &&
+        (a.conversation === "native" || a.conversation === "terminal"),
     )
   )
     invalid();
@@ -165,27 +173,6 @@ export function statusLabel(status: string): string {
     )[status] ?? status
   );
 }
-const unavailableLabels: Record<string, string> = {
-  unsupported: "この CLI は送信に未対応です。",
-  unregistered: "対象セッションが未登録、または特定できません。",
-  blocked: "対象は承認待ちのため、送信できません。",
-  unknown: "対象の状態を確認できないため、送信できません。",
-  unavailable: "対象を利用できないため、送信できません。",
-};
-export function unavailableReason(agent: Agent): string {
-  if (agent.send_unavailable)
-    return unavailableLabels[agent.send_unavailable] ?? agent.send_unavailable;
-  if (!agent.session_id) return unavailableLabels.unregistered!;
-  if (!["codex", "claude"].includes(agent.harness))
-    return `${agent.harness} は送信に未対応です。`;
-  if (!["idle", "working", "done"].includes(agent.status))
-    return (
-      unavailableLabels[agent.status] ??
-      `現在の状態 (${agent.status}) では送信できません。`
-    );
-  return "";
-}
-
 export interface ScreenCapture {
   pane_id: string;
   terminal_id: string;
@@ -218,4 +205,42 @@ export async function fetchScreen(
   )
     invalid();
   return body as unknown as ScreenCapture;
+}
+
+export interface TerminalRows {
+  pane_id: string;
+  terminal_id: string;
+  session_id: string;
+  start: number;
+  rows: string[];
+  live: number;
+  captured_at: number;
+}
+function row(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** Rendered terminal rows: the latest, from a row to the bottom, or the page before a row. */
+export async function fetchTerminal(
+  pane: string,
+  terminal: string,
+  session: string,
+  cursor: { from?: number; to?: number } = {},
+): Promise<TerminalRows> {
+  const query = new URLSearchParams({ pane, terminal, session });
+  if (cursor.from !== undefined) query.set("from", String(cursor.from));
+  if (cursor.to !== undefined) query.set("to", String(cursor.to));
+  const body = await request(`/api/terminal?${query}`);
+  if (
+    !record(body) ||
+    body.pane_id !== pane ||
+    body.terminal_id !== terminal ||
+    body.session_id !== session ||
+    !row(body.start) ||
+    !row(body.live) ||
+    !Array.isArray(body.rows) ||
+    !body.rows.every((line) => typeof line === "string") ||
+    typeof body.captured_at !== "number"
+  )
+    invalid();
+  return body as unknown as TerminalRows;
 }

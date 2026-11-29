@@ -10,7 +10,8 @@ const agent: Agent = {
   harness: "codex",
   status: "working",
   session_id: "s",
-  send_unavailable: null,
+  terminal_id: "t",
+  conversation: "native",
 };
 let fetcher: ReturnType<typeof vi.fn>;
 beforeEach(() => {

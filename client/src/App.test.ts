@@ -9,7 +9,8 @@ const agent = {
   harness: "codex",
   status: "idle",
   session_id: "s",
-  send_unavailable: null,
+  terminal_id: "t",
+  conversation: "native",
 };
 beforeEach(() => {
   window.history.replaceState(null, "", "/");

@@ -1,5 +1,5 @@
 //! Read existing CLI transcripts without a parallel journal or mutable history cache.
-use crate::herdr::{Agent, error};
+use crate::herdr::{Agent, Source, error};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -167,6 +167,16 @@ pub struct Conversation {
     pub has_more: bool,
 }
 
+/// Native transcript directory under HOME, for the CLIs whose history is read.
+#[must_use]
+pub fn transcript_root(harness: &str) -> Option<&'static str> {
+    match harness {
+        "codex" => Some(".codex/sessions"),
+        "claude" => Some(".claude/projects"),
+        _ => None,
+    }
+}
+
 /// Synchronous bounded disk I/O; HTTP callers should use `spawn_blocking`.
 /// # Errors
 /// Returns an error for missing, ambiguous, mismatched, or unreadable native transcripts.
@@ -184,24 +194,21 @@ pub fn read_page(agent: &Agent, home: &Path, page: &Page) -> Result<Conversation
         Page::Latest => None,
         Page::Before(text) | Page::After(text) => Some(Cursor::decode(text)?),
     };
-    let session = agent
-        .agent_session
-        .as_ref()
-        .ok_or_else(|| error("unregistered", "Native session information is absent"))?;
-    let session_id = agent
-        .session_id
-        .clone()
-        .ok_or_else(|| error("unavailable", "Session process identity is unavailable"))?;
-    let root = match agent.harness.as_str() {
-        "codex" => home.join(".codex/sessions"),
-        "claude" => home.join(".claude/projects"),
-        _ => {
-            return Err(error(
-                "unsupported",
-                "History supports Codex and Claude Code",
-            ));
-        }
+    let terminal = || {
+        error(
+            "terminal_conversation",
+            "This agent's replies are read from its terminal output",
+        )
     };
+    let (Source::Native, Some(root), Some(session)) = (
+        agent.conversation,
+        transcript_root(&agent.harness),
+        agent.agent_session.as_ref(),
+    ) else {
+        return Err(terminal());
+    };
+    let root = home.join(root);
+    let session_id = agent.session_id.clone();
     let path = resolve_path(&root, &session.kind, &session.value)?;
     let expected_id = if session.kind == "id" {
         session.value.clone()
@@ -587,8 +594,8 @@ mod tests {
             cwd: "/tmp".into(),
             harness: harness.into(),
             status: "idle".into(),
-            session_id: Some("opaque-session".into()),
-            send_unavailable: None,
+            session_id: "opaque-session".into(),
+            conversation: crate::herdr::Source::Native,
             terminal_id: "terminal".into(),
             agent_session: Some(crate::herdr::AgentSession {
                 source: format!("herdr:{harness}"),
