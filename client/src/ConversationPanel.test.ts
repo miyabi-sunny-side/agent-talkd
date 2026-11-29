@@ -6,6 +6,8 @@ const agent: Agent = {
   pane_id: "w:p",
   name: "codex",
   workspace: "work",
+  workspace_id: "w1",
+  tab_id: "w1:t1",
   cwd: "/work",
   harness: "codex",
   status: "working",

@@ -1,12 +1,27 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { fetchAgents, errorReason, statusLabel, type Agent } from "./api";
+  import {
+    fetchOverview,
+    errorReason,
+    statusLabel,
+    type Agent,
+    type Heading,
+    type Overview,
+  } from "./api";
   import { currentRoute, navigate, onPopstate, type Route } from "./router";
   import ConversationPanel from "./ConversationPanel.svelte";
   import ThemeModal from "./ThemeModal.svelte";
+  import StartModal from "./StartModal.svelte";
+  import PaneModal from "./PaneModal.svelte";
+  import WorkspaceModal from "./WorkspaceModal.svelte";
   let visualHeight = $state<number | undefined>();
   let visualTop = $state(0);
-  let agents = $state<Agent[]>([]);
+  let overview = $state<Overview>({ agents: [], workspaces: [], tabs: [] });
+  const agents = $derived(overview.agents);
+  /** Open start dialog: null from the list, or the pane it starts beside. */
+  let starting = $state<Agent | null | undefined>(undefined);
+  let managing = $state<Agent | null>(null);
+  let managingWorkspace = $state<Heading | null>(null);
   let phase = $state<"loading" | "ready" | "error">("loading");
   let reason = $state("");
   let route = $state<Route>(currentRoute());
@@ -46,11 +61,18 @@
   const groups = $derived.by(() => {
     const groups = new Map<string, Agent[]>();
     for (const agent of agents)
-      groups.set(agent.workspace, [
-        ...(groups.get(agent.workspace) ?? []),
+      groups.set(agent.workspace_id, [
+        ...(groups.get(agent.workspace_id) ?? []),
         agent,
       ]);
-    return [...groups];
+    return [...groups].map(([id, members]) => ({
+      heading: overview.workspaces.find((w) => w.id === id) ?? {
+        id,
+        workspace_id: id,
+        label: members[0]!.workspace,
+      },
+      members,
+    }));
   });
   $effect(() => {
     document.title =
@@ -61,9 +83,9 @@
   async function refresh() {
     const id = ++generation;
     try {
-      const found = await fetchAgents();
+      const found = await fetchOverview();
       if (disposed || id !== generation) return;
-      agents = found;
+      overview = found;
       phase = "ready";
       reason = "";
     } catch (error) {
@@ -115,6 +137,26 @@
     await tick();
     if (menuOpen)
       document.querySelector<HTMLButtonElement>(".menu-item")?.focus();
+  }
+  /** Open a new pane once Herdr lists the agent started in it (its identity includes the kind). */
+  async function opened(pane: string, waitForAgent: boolean) {
+    starting = undefined;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await refresh();
+      const listed = agents.find((agent) => agent.pane_id === pane);
+      if (listed && (!waitForAgent || listed.harness)) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    navigate({ view: "agent", pane }, "push");
+    route = { view: "agent", pane };
+    fromRegistry = true;
+  }
+  async function closedPane() {
+    managing = null;
+    await refresh();
+    navigate({ view: "registry" }, "replace");
+    route = { view: "registry" };
+    fromRegistry = false;
   }
   function openTheme() {
     menuOpen = false;
@@ -192,7 +234,20 @@
       ></button>
       <nav class="menu-dropdown" aria-label="メニュー">
         <button class="menu-item" onclick={home}>エージェント一覧</button
-        ><button class="menu-item" onclick={openTheme}>テーマ設定</button>
+        ><button
+          class="menu-item"
+          onclick={() => {
+            menuOpen = false;
+            starting = route.view === "agent" ? selected : null;
+          }}>新しい agent</button
+        >{#if route.view === "agent" && live}<button
+            class="menu-item"
+            onclick={() => {
+              menuOpen = false;
+              managing = live;
+            }}>この pane の名前・閉じる</button
+          >{/if}<button class="menu-item" onclick={openTheme}>テーマ設定</button
+        >
       </nav>{/if}
   </div>
 {/snippet}
@@ -257,9 +312,9 @@
   <main>
     <section class="registry" aria-labelledby="registry-heading">
       <div class="registry-summary">
-        <h1 id="registry-heading">稼働中の agent</h1>
+        <h1 id="registry-heading">Herdr の pane</h1>
         <output aria-live="polite" class:failed={!!reason}
-          >{phase === "loading" ? "確認中" : `${agents.length} agent`}</output
+          >{phase === "loading" ? "確認中" : `${agents.length} pane`}</output
         >
       </div>
       {#if reason}<div class="history-error" role="alert">
@@ -274,16 +329,22 @@
           class="state-card"
         >
           <p>
-            稼働中の agent はありません。<br />Herdr
-            の対象が見つかると、ここに現れます。
+            Herdr に pane はありません。<br />「新しい agent」で起こせます。
           </p>
         </div>
       {:else}<ul class="session-list" aria-label="エージェント一覧">
-          {#each groups as [workspace, members], index (workspace)}<li
+          {#each groups as { heading, members }, index (heading.id)}<li
               class="session-card"
               style={`--index:${index}`}
             >
-              <h2 class="session-title">{workspace}</h2>
+              <div class="session-head">
+                <h2 class="session-title">{heading.label || heading.id}</h2>
+                <button
+                  class="quiet-button"
+                  aria-label={`${heading.label || heading.id} を管理`}
+                  onclick={() => (managingWorkspace = heading)}>管理</button
+                >
+              </div>
               <div class="agent-buttons">
                 {#each members as agent (agent.pane_id)}<button
                     class="agent-btn"
@@ -293,13 +354,47 @@
                     aria-label={`${agent.name} (${agent.status}) の会話を表示`}
                     onclick={() => openAgent(agent)}
                     ><span>{agent.name}</span><small
-                      >{agent.harness} · {statusLabel(agent.status)}</small
+                      >{agent.harness
+                        ? `${agent.harness} · ${statusLabel(agent.status)}`
+                        : "端末"}</small
                     ></button
                   >{/each}
               </div>
             </li>{/each}
         </ul>{/if}
+      {#if phase !== "loading"}<button
+          class="quiet-button start-agent"
+          onclick={() => (starting = null)}>新しい agent を起こす</button
+        >{/if}
     </section>
   </main>
 {/if}
 {#if themeOpen}<ThemeModal onclose={closeTheme} />{/if}
+{#if starting !== undefined}<StartModal
+    {overview}
+    beside={starting}
+    onclose={() => (starting = undefined)}
+    onopen={opened}
+  />{/if}
+{#if managing}<PaneModal
+    agent={managing}
+    onclose={() => (managing = null)}
+    onrenamed={() => {
+      managing = null;
+      void refresh();
+    }}
+    onclosed={closedPane}
+  />{/if}
+{#if managingWorkspace}<WorkspaceModal
+    workspace={managingWorkspace}
+    tabs={overview.tabs.filter(
+      (tab) => tab.workspace_id === managingWorkspace?.id,
+    )}
+    panes={agents.filter((a) => a.workspace_id === managingWorkspace?.id)}
+    onclose={() => (managingWorkspace = null)}
+    onchanged={() => void refresh()}
+    onclosed={() => {
+      managingWorkspace = null;
+      void refresh();
+    }}
+  />{/if}

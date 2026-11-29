@@ -197,18 +197,20 @@ viewport 全幅。左右 gutter は詳細 `.detail-bar-primary` と共通 token�
 
 ### 7.2 Menu (template dropdown) とテーマモーダル
 
-- 右寄せ dropdown (overlay + panel)。項目: Agents / テーマ設定。
+- 右寄せ dropdown (overlay + panel)。項目: Agents / 新しい agent / (詳細では) この pane の
+  名前・閉じる / テーマ設定。
 - 「テーマ設定」はテーマモーダル (§8) を開く。ラベルは §4.4 のとおり。
 - Escape / overlay で閉じ、起点 menu ボタンへ focus 復帰。
 
 ### 7.3 Registry (一覧)
 
-- compact summary (≤40px): 見出し「稼働中の agent」+ aria-live 件数。章番号なし。
-- agents を backend+session で group し session カード1枚に agent ボタンを並べる
-  (優先: claude → codex → grok → 他)。ボタンは registry 実データから動的生成。
+- compact summary (≤40px): 見出し + aria-live 件数。章番号なし。
+- Herdr の全 pane (agent の居ない shell を含む) を workspace ごとのカードに並べる。
+  ボタンは Herdr の snapshot から動的生成する。カード見出しの横に workspace の管理を置く。
 - ボタン: 可視は name、状態は 2px border 色、aria-label に state、
-  min-height 44px。カードに作業先を表示し、詳細では cwd / runtime を読める。
-  pane_id は通常非表示。送信不能でも詳細から理由と取得済み報告を読める。
+  min-height 44px。agent の居ない pane は種類の代わりに「端末」と示す。
+  pane_id は通常非表示。
+- 一覧の末尾に新しい agent を起こす quiet-button を全幅で置く (§7.11)。
 - loading / empty / error は従来どおり。
 
 ### 7.4 詳細ヘッダー (2段)
@@ -419,6 +421,18 @@ maskable 版は通常版の描画を中心 (256,256) 基準で `scale(0.875)` �
 - 会話 / 画面切替は対象・draft・会話ページ・読み位置を保持し、戻る履歴を増やさない。
   hidden の本文は focus 対象にしない。非同期更新で操作 focus や画面の scroll 位置を
   奪わず、状態だけ `aria-live="polite"` で伝える。端末全文を live announcement しない。
+
+### 7.11 pane と agent の管理
+
+- 新しい agent: CLI の種類 (Herdr の一覧 + 名前で指定)、作業ディレクトリ (既知の候補つき)、
+  置き場所 (新しい workspace / workspace の新しいタブ / 開いている pane の右・下に分割)、
+  任意の名前を 1 つのモーダルで選ぶ。起きたら新しい pane の詳細を開く。起動直後の問いは
+  §7.10 のキーでそのまま答える。pane は作れて agent が起きなかった時は理由と pane を開く導線を出す。
+- 名前の変更と閉じる操作は pane・workspace ごとのモーダルにまとめる。名前の欄と保存を上に、
+  閉じる操作をモーダルの最下部へ境界線で離して置く。閉じるボタンは `--danger` の枠と文字で、
+  閉じる対象と「元に戻せない」ことを直前の文で示す。
+- workspace を閉じる時は、表示中に見えていた pane の組と Herdr の今の組を照合し、
+  変わっていたら閉じずに理由を示す。
 
 ## 8. モーダル共通規約 (copy-then-own)
 

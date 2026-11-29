@@ -15,7 +15,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::{
     config::Config,
-    herdr::{Format, Herdr, Rows},
+    herdr::{Format, Herdr, Placement, Rename, Rows},
     history, images,
 };
 
@@ -96,9 +96,17 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
             &json!({"name":"agent-talk","version":env!("CARGO_PKG_VERSION")}),
         ),
         (&Method::GET, "/api/agents") => match console.herdr.list().await {
-            Ok(agents) => json_response(StatusCode::OK, &BTreeMap::from([("agents", agents)])),
+            Ok(overview) => json_response(StatusCode::OK, &overview),
             Err(error) => adapter_error(&error),
         },
+        (&Method::GET, "/api/kinds") => match console.herdr.kinds().await {
+            Ok(kinds) => json_response(StatusCode::OK, &json!({"kinds":kinds})),
+            Err(error) => adapter_error(&error),
+        },
+        (&Method::POST, "/api/panes") => start(&console, request).await,
+        (&Method::POST, "/api/panes/close") => close(&console, request).await,
+        (&Method::POST, "/api/workspaces/close") => close_workspace(&console, request).await,
+        (&Method::POST, "/api/rename") => rename(&console, request).await,
         (&Method::GET, "/api/screen") => screen(&console, request.uri().query()).await,
         (&Method::GET, "/api/terminal") => terminal(&console, request.uri().query()).await,
         (&Method::GET, "/api/conversation") => conversation(&console, request.uri().query()).await,
@@ -393,6 +401,101 @@ async fn keys(console: &Console, request: Request<Incoming>) -> HttpResponse {
         .await
     {
         Ok(()) => json_response(StatusCode::OK, &json!({"status":"submitted"})),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    placement: Placement,
+    cwd: String,
+    kind: String,
+    name: Option<String>,
+}
+
+async fn start(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let start = match json_body::<Start>(request).await {
+        Ok(start) => start,
+        Err(response) => return response,
+    };
+    let _guard = console.input.lock().await;
+    match console
+        .herdr
+        .start(
+            &start.placement,
+            &start.cwd,
+            &start.kind,
+            start.name.as_deref().filter(|name| !name.trim().is_empty()),
+        )
+        .await
+    {
+        Ok(started) => json_response(StatusCode::OK, &started),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    pane_id: String,
+    session_id: String,
+}
+
+async fn close(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let target = match json_body::<Target>(request).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    if !valid_target(&target.pane_id, &target.session_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "宛先を確認してください",
+        );
+    }
+    let _guard = console.input.lock().await;
+    match console
+        .herdr
+        .close(&target.pane_id, &target.session_id)
+        .await
+    {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status":"closed"})),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceClose {
+    workspace_id: String,
+    terminals: Vec<String>,
+}
+
+async fn close_workspace(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let target = match json_body::<WorkspaceClose>(request).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let _guard = console.input.lock().await;
+    match console
+        .herdr
+        .close_workspace(&target.workspace_id, &target.terminals)
+        .await
+    {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status":"closed"})),
+        Err(error) => adapter_error(&error),
+    }
+}
+
+async fn rename(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let rename = match json_body::<Rename>(request).await {
+        Ok(rename) => rename,
+        Err(response) => return response,
+    };
+    let _guard = console.input.lock().await;
+    match console.herdr.rename(&rename).await {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status":"renamed"})),
         Err(error) => adapter_error(&error),
     }
 }

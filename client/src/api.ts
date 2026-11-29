@@ -1,8 +1,12 @@
+/** A Herdr pane; `harness` is empty when no agent runs in it. */
 export interface Agent {
   pane_id: string;
   terminal_id: string;
   name: string;
+  /** Workspace label; `workspace_id` addresses it. */
   workspace: string;
+  workspace_id: string;
+  tab_id: string;
   cwd: string;
   harness: string;
   status: string;
@@ -70,11 +74,34 @@ async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   }
   return body;
 }
-export async function fetchAgents(): Promise<Agent[]> {
+export interface Heading {
+  id: string;
+  workspace_id: string;
+  label: string;
+}
+export interface Overview {
+  agents: Agent[];
+  workspaces: Heading[];
+  tabs: Heading[];
+}
+function headings(value: unknown): value is Heading[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (h) =>
+        record(h) &&
+        ["id", "workspace_id", "label"].every((k) => typeof h[k] === "string"),
+    )
+  );
+}
+/** Every Herdr pane, with the workspaces and tabs that head them. */
+export async function fetchOverview(): Promise<Overview> {
   const body = await request("/api/agents");
   if (
     !record(body) ||
     !Array.isArray(body.agents) ||
+    !headings(body.workspaces) ||
+    !headings(body.tabs) ||
     !body.agents.every(
       (a) =>
         record(a) &&
@@ -83,6 +110,8 @@ export async function fetchAgents(): Promise<Agent[]> {
           "terminal_id",
           "name",
           "workspace",
+          "workspace_id",
+          "tab_id",
           "cwd",
           "harness",
           "status",
@@ -92,7 +121,17 @@ export async function fetchAgents(): Promise<Agent[]> {
     )
   )
     invalid();
-  return body.agents as Agent[];
+  return body as unknown as Overview;
+}
+export async function fetchKinds(): Promise<string[]> {
+  const body = await request("/api/kinds");
+  if (
+    !record(body) ||
+    !Array.isArray(body.kinds) ||
+    !body.kinds.every((k) => typeof k === "string")
+  )
+    invalid();
+  return body.kinds as string[];
 }
 export async function fetchConversation(
   pane: string,
@@ -123,14 +162,69 @@ export async function fetchConversation(
     invalid();
   return body as unknown as Conversation;
 }
-async function write(path: string, body: object): Promise<unknown> {
+async function write(
+  path: string,
+  body: object,
+  status = "submitted",
+): Promise<unknown> {
   const result = await request(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!record(result) || result.status !== "submitted") invalid();
+  if (!record(result) || result.status !== status) invalid();
   return result;
+}
+export type Placement =
+  | { kind: "workspace" }
+  | { kind: "tab"; workspace_id: string }
+  | { kind: "split"; pane_id: string; direction: "right" | "down" };
+export interface Launch {
+  pane_id: string;
+  started: boolean;
+  message?: string;
+}
+/** Make a pane with Herdr and start an agent of `kind` in it. */
+export async function startAgent(
+  placement: Placement,
+  cwd: string,
+  kind: string,
+  name: string | null,
+): Promise<Launch> {
+  const body = await request("/api/panes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ placement, cwd, kind, name }),
+  });
+  if (
+    !record(body) ||
+    typeof body.pane_id !== "string" ||
+    typeof body.started !== "boolean" ||
+    !(body.message === undefined || typeof body.message === "string")
+  )
+    invalid();
+  return body as unknown as Launch;
+}
+export async function closePane(
+  pane_id: string,
+  session_id: string,
+): Promise<void> {
+  await write("/api/panes/close", { pane_id, session_id }, "closed");
+}
+/** Close a workspace that still holds exactly these terminals. */
+export async function closeWorkspace(
+  workspace_id: string,
+  terminals: string[],
+): Promise<void> {
+  await write("/api/workspaces/close", { workspace_id, terminals }, "closed");
+}
+export type Rename =
+  | { kind: "agent"; pane_id: string; session_id: string; name: string }
+  | { kind: "pane"; pane_id: string; session_id: string; label: string }
+  | { kind: "tab"; tab_id: string; label: string }
+  | { kind: "workspace"; workspace_id: string; label: string };
+export async function rename(target: Rename): Promise<void> {
+  await write("/api/rename", target, "renamed");
 }
 /** Send a letter. Herdr prompts the agent, or it is typed with Enter when the agent is blocked. */
 export async function sendMessage(

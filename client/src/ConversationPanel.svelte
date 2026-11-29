@@ -339,7 +339,9 @@
       if (!imageFailed) imageStatus = "";
       result = `${
         via === "input"
-          ? "承認待ちのため、端末へ文字と Enter として入力しました。"
+          ? target.harness
+            ? "承認待ちのため、端末へ文字と Enter として入力しました。"
+            : "端末へ文字と Enter として入力しました。"
           : "送信を受け付けました。Herdr の入力受付を確認しました。"
       }${
         target.conversation === "native"
@@ -419,8 +421,8 @@
   </div>
   {#snippet heading()}
     <div class="conversation-meta">
-      <span>{target.name} · {target.harness}</span><span
-        >{statusLabel(agent.status)}</span
+      <span>{target.name} · {target.harness || "端末"}</span><span
+        >{target.harness ? statusLabel(agent.status) : ""}</span
       >
     </div>
     <p class="conversation-cwd">{agent.cwd}</p>

@@ -1202,3 +1202,95 @@ main.detail-view {
     padding-inline: 6px;
   }
 }
+
+/* Pane and agent management (DESIGN.md §7.11). */
+.session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.session-head .session-title {
+  margin: 0;
+  min-width: 0;
+}
+.session-head .quiet-button {
+  flex-shrink: 0;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+.start-agent {
+  width: 100%;
+  margin-top: 12px;
+}
+.manage-form {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.manage-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.manage-form input,
+.manage-form select {
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  color: var(--on-surface);
+  background: var(--surface);
+  font-size: 14px;
+}
+.primary-button {
+  min-height: 44px;
+  padding: 8px 20px;
+  border: 1px solid var(--on-surface);
+  border-radius: 999px;
+  background: var(--on-surface);
+  color: var(--surface);
+  font-weight: 600;
+  cursor: pointer;
+}
+.primary-button:disabled,
+.danger-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.manage-failure {
+  margin: 0 0 12px;
+  color: var(--danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.manage-saved {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.manage-saved:empty {
+  display: none;
+}
+/* Irreversible closing sits apart, below everything else in the dialog. */
+.danger-zone {
+  margin-top: 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.danger-button {
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  background: transparent;
+  cursor: pointer;
+}
+.danger-button:hover {
+  background: var(--danger-subtle);
+}

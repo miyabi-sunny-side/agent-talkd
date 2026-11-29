@@ -21,6 +21,8 @@ const MAX_SCREEN_BYTES: usize = 256 * 1024;
 const MAX_ANSI_SCREEN_BYTES: usize = 1024 * 1024;
 const MAX_KEYS: usize = 32;
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Herdr may wait for a started CLI to become ready.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Herdr returns at most this many rows from its recent scrollback sources.
 const RECENT_ROWS: u64 = 1000;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
@@ -64,8 +66,12 @@ pub enum Source {
 pub struct Agent {
     pub pane_id: String,
     pub name: String,
+    /// Workspace label for display; `workspace_id` addresses it.
     pub workspace: String,
+    pub workspace_id: String,
+    pub tab_id: String,
     pub cwd: String,
+    /// Agent kind Herdr detected in the pane; empty for a pane without an agent.
     pub harness: String,
     pub status: String,
     /// Opaque identity of the agent occupying the terminal, derived from Herdr identifiers.
@@ -75,6 +81,63 @@ pub struct Agent {
     // Keep the native Herdr field name in the observation API.
     #[allow(clippy::struct_field_names)]
     pub agent_session: Option<AgentSession>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Heading {
+    pub id: String,
+    pub workspace_id: String,
+    pub label: String,
+}
+
+/// Every pane Herdr reports, with the workspaces and tabs that head them.
+#[derive(Debug, Serialize)]
+pub struct Overview {
+    pub agents: Vec<Agent>,
+    pub workspaces: Vec<Heading>,
+    pub tabs: Vec<Heading>,
+}
+
+/// Where a new agent's pane is made.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Placement {
+    Workspace,
+    Tab { workspace_id: String },
+    Split { pane_id: String, direction: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Launch {
+    pub pane_id: String,
+    pub started: bool,
+    /// Herdr's reason when the pane was made but the agent did not start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// What to rename. Panes and agents are addressed with their checked session.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Rename {
+    Agent {
+        pane_id: String,
+        session_id: String,
+        name: String,
+    },
+    Pane {
+        pane_id: String,
+        session_id: String,
+        label: String,
+    },
+    Tab {
+        tab_id: String,
+        label: String,
+    },
+    Workspace {
+        workspace_id: String,
+        label: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -178,17 +241,33 @@ impl Herdr {
 
     /// # Errors
     /// Returns an error if Herdr cannot provide a valid session snapshot.
-    pub async fn list(&self) -> Result<Vec<Agent>> {
+    pub async fn list(&self) -> Result<Overview> {
         let result = self.call("session.snapshot", json!({}), false).await?;
         let snapshot = &result["snapshot"];
-        let rows = snapshot["agents"]
+        let panes = snapshot["panes"]
             .as_array()
-            .context("Herdr snapshot has no agents")?;
-        if rows.len() > 256 {
-            bail!("Herdr returned too many agents");
+            .context("Herdr snapshot has no panes")?;
+        if panes.len() > 256 {
+            bail!("Herdr returned too many panes");
         }
-        let mut agents = Vec::with_capacity(rows.len());
-        for row in rows {
+        let empty = Vec::new();
+        let reported = snapshot["agents"].as_array().unwrap_or(&empty);
+        let mut agents = Vec::with_capacity(panes.len());
+        for pane in panes {
+            // The agent entry adds what a pane omits, such as the agent's name.
+            let mut row = pane.clone();
+            if let (Some(row), Some(agent)) = (
+                row.as_object_mut(),
+                reported
+                    .iter()
+                    .find(|agent| agent["pane_id"] == pane["pane_id"])
+                    .and_then(Value::as_object),
+            ) {
+                for (key, value) in agent {
+                    row.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+            let row = &row;
             let mut agent = parse_agent(row)?;
             let tab = snapshot["tabs"]
                 .as_array()
@@ -197,17 +276,34 @@ impl Herdr {
             agents.push(agent);
         }
         distinguish_agent_names(&mut agents);
-        for agent in &mut agents {
-            if let Some(label) = snapshot["workspaces"]
+        let labels = |key: &str, id: &str| -> Vec<Heading> {
+            snapshot[key]
                 .as_array()
-                .and_then(|ws| ws.iter().find(|w| w["workspace_id"] == agent.workspace))
-                .and_then(|w| w["label"].as_str())
-                .filter(|s| !s.is_empty())
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some(Heading {
+                        id: row[id].as_str()?.to_owned(),
+                        workspace_id: row["workspace_id"].as_str()?.to_owned(),
+                        label: row["label"].as_str().unwrap_or_default().to_owned(),
+                    })
+                })
+                .collect()
+        };
+        let workspaces = labels("workspaces", "workspace_id");
+        for agent in &mut agents {
+            if let Some(workspace) = workspaces
+                .iter()
+                .find(|w| w.id == agent.workspace_id && !w.label.is_empty())
             {
-                label.clone_into(&mut agent.workspace);
+                workspace.label.clone_into(&mut agent.workspace);
             }
         }
-        Ok(agents)
+        Ok(Overview {
+            agents,
+            workspaces,
+            tabs: labels("tabs", "tab_id"),
+        })
     }
 
     /// # Errors
@@ -215,11 +311,9 @@ impl Herdr {
     pub async fn get(&self, pane: &str) -> Result<Agent> {
         validate_pane(pane)?;
         let result = self
-            .call("agent.get", json!({"target":pane}), false)
+            .call("pane.get", json!({"pane_id":pane}), false)
             .await?;
-        let row = result
-            .get("agent")
-            .context("Herdr agent.get has no agent")?;
+        let row = result.get("pane").context("Herdr pane.get has no pane")?;
         if row["pane_id"].as_str() != Some(pane) {
             return Err(error("session_changed", "Herdr returned a different pane"));
         }
@@ -421,6 +515,14 @@ impl Herdr {
         validate_message(text)?;
         let agent = self.get(pane).await?;
         validate_destination(&agent, expected_session)?;
+        if agent.harness.is_empty() {
+            self.write(
+                "pane.send_input",
+                json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
+            )
+            .await?;
+            return Ok(Delivery::Input);
+        }
         // Herdr resolves the live agent of this pane. It refuses a blocked agent before
         // writing anything, so the same text can then be typed and entered exactly once.
         let response = match self
@@ -498,7 +600,196 @@ impl Herdr {
         self.call(method, params, true).await.map(drop)
     }
 
+    /// Agent kinds Herdr ships detection for; `agent.start` may accept more names.
+    /// # Errors
+    /// Returns an error when Herdr cannot list its agent manifests.
+    pub async fn kinds(&self) -> Result<Vec<String>> {
+        let result = self
+            .call("server.agent_manifests", json!({}), false)
+            .await?;
+        Ok(result["manifests"]
+            .as_array()
+            .context("Herdr returned no agent manifests")?
+            .iter()
+            .filter_map(|manifest| manifest["agent"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// Make a pane and start an agent of `kind` in it.
+    /// # Errors
+    /// Rejects invalid requests and reports when Herdr could not make the pane.
+    pub async fn start(
+        &self,
+        placement: &Placement,
+        cwd: &str,
+        kind: &str,
+        name: Option<&str>,
+    ) -> Result<Launch> {
+        validate_name(kind, false)?;
+        if let Some(name) = name {
+            validate_name(name, false)?;
+        }
+        if !cwd.starts_with('/') || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+            return Err(error(
+                "invalid_input",
+                "Working directory must be an absolute path",
+            ));
+        }
+        let pane = match placement {
+            Placement::Workspace => self
+                .call("workspace.create", json!({"cwd":cwd}), true)
+                .await?["root_pane"]["pane_id"]
+                .clone(),
+            Placement::Tab { workspace_id } => self
+                .call(
+                    "tab.create",
+                    json!({"workspace_id":workspace_id,"cwd":cwd}),
+                    true,
+                )
+                .await?["root_pane"]["pane_id"]
+                .clone(),
+            Placement::Split { pane_id, direction } => {
+                validate_pane(pane_id)?;
+                if !matches!(direction.as_str(), "right" | "down") {
+                    return Err(error("invalid_input", "Split right or down"));
+                }
+                self.call(
+                    "pane.split",
+                    json!({"target_pane_id":pane_id,"direction":direction,"cwd":cwd}),
+                    true,
+                )
+                .await?["pane"]["pane_id"]
+                    .clone()
+            }
+        };
+        let pane_id = pane
+            .as_str()
+            .context("Herdr did not report the new pane")?
+            .to_owned();
+        let number = pane_id.split_once(":p").map_or("", |(_, n)| n);
+        let name = name.map_or_else(|| format!("{kind}-{number}"), str::to_owned);
+        // Herdr waits until the CLI is ready for input; a start prompt shows as blocked.
+        let started = self
+            .call_within(
+                "agent.start",
+                json!({"name":name,"kind":kind,"pane_id":pane_id,"timeout_ms":START_TIMEOUT.as_millis()}),
+                true,
+                START_TIMEOUT + CALL_TIMEOUT,
+            )
+            .await;
+        Ok(match started {
+            Ok(_) => Launch {
+                pane_id,
+                started: true,
+                message: None,
+            },
+            Err(err) => Launch {
+                pane_id,
+                started: false,
+                message: Some(
+                    err.downcast_ref::<RemoteError>()
+                        .map_or_else(|| err.to_string(), |err| err.message.clone()),
+                ),
+            },
+        })
+    }
+
+    /// Close a pane while it still holds the expected occupant.
+    /// # Errors
+    /// Rejects changed sessions and failed acknowledgements.
+    pub async fn close(&self, pane: &str, expected_session: &str) -> Result<()> {
+        let agent = self.get(pane).await?;
+        validate_destination(&agent, expected_session)?;
+        self.write("pane.close", json!({"pane_id":agent.pane_id}))
+            .await
+    }
+
+    /// Close a workspace while it still holds exactly the terminals the person saw.
+    /// # Errors
+    /// Rejects a workspace whose panes changed, and failed acknowledgements.
+    pub async fn close_workspace(&self, workspace: &str, terminals: &[String]) -> Result<()> {
+        let overview = self.list().await?;
+        let mut current: Vec<&str> = overview
+            .agents
+            .iter()
+            .filter(|agent| agent.workspace_id == workspace)
+            .map(|agent| agent.terminal_id.as_str())
+            .collect();
+        let mut expected: Vec<&str> = terminals.iter().map(String::as_str).collect();
+        current.sort_unstable();
+        expected.sort_unstable();
+        if current.is_empty() || current != expected {
+            return Err(error(
+                "session_changed",
+                "The workspace's panes changed; refresh before closing it",
+            ));
+        }
+        self.write("workspace.close", json!({"workspace_id":workspace}))
+            .await
+    }
+
+    /// # Errors
+    /// Rejects invalid names, changed sessions, and failed acknowledgements.
+    pub async fn rename(&self, rename: &Rename) -> Result<()> {
+        match rename {
+            Rename::Agent {
+                pane_id,
+                session_id,
+                name,
+            } => {
+                validate_name(name, true)?;
+                let agent = self.get(pane_id).await?;
+                validate_destination(&agent, session_id)?;
+                let name = (!name.is_empty()).then_some(name);
+                self.write("agent.rename", json!({"target":agent.pane_id,"name":name}))
+                    .await
+            }
+            Rename::Pane {
+                pane_id,
+                session_id,
+                label,
+            } => {
+                validate_name(label, true)?;
+                let agent = self.get(pane_id).await?;
+                validate_destination(&agent, session_id)?;
+                let label = (!label.is_empty()).then_some(label);
+                self.write(
+                    "pane.rename",
+                    json!({"pane_id":agent.pane_id,"label":label}),
+                )
+                .await
+            }
+            Rename::Tab { tab_id, label } => {
+                validate_name(label, false)?;
+                self.write("tab.rename", json!({"tab_id":tab_id,"label":label}))
+                    .await
+            }
+            Rename::Workspace {
+                workspace_id,
+                label,
+            } => {
+                validate_name(label, false)?;
+                self.write(
+                    "workspace.rename",
+                    json!({"workspace_id":workspace_id,"label":label}),
+                )
+                .await
+            }
+        }
+    }
+
     async fn call(&self, method: &str, params: Value, mutating: bool) -> Result<Value> {
+        self.call_within(method, params, mutating, CALL_TIMEOUT)
+            .await
+    }
+
+    async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        mutating: bool,
+        limit: Duration,
+    ) -> Result<Value> {
         let mut stream = tokio::time::timeout(CALL_TIMEOUT, UnixStream::connect(&self.socket))
             .await
             .map_err(|_| error("unavailable", "Herdr did not accept the connection"))?
@@ -529,7 +820,7 @@ impl Herdr {
             }
             Ok(line)
         };
-        let line = tokio::time::timeout(CALL_TIMEOUT, exchange)
+        let line = tokio::time::timeout(limit, exchange)
             .await
             .map_err(|_| error(failure_code(mutating), "Herdr API timed out"))?
             .map_err(|err| error(failure_code(mutating), err.to_string()))?;
@@ -584,6 +875,20 @@ pub fn validate_keys(keys: &[String]) -> Result<()> {
         return Err(error(
             "invalid_input",
             "Keys must be 1 to 32 names without spaces or control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Names and labels are short, single-line text; `optional` allows clearing with "".
+fn validate_name(name: &str, optional: bool) -> Result<()> {
+    if (!optional && name.trim().is_empty())
+        || name.chars().count() > 64
+        || name.chars().any(char::is_control)
+    {
+        return Err(error(
+            "invalid_input",
+            "Names must be one line of at most 64 characters",
         ));
     }
     Ok(())
@@ -678,6 +983,8 @@ fn parse_agent(row: &Value) -> Result<Agent> {
         terminal_id,
         name: agent_name(row, None),
         workspace: required("workspace_id")?,
+        workspace_id: required("workspace_id")?,
+        tab_id: row["tab_id"].as_str().unwrap_or_default().to_owned(),
         cwd: row["foreground_cwd"]
             .as_str()
             .or_else(|| row["cwd"].as_str())
@@ -716,10 +1023,11 @@ fn distinguish_agent_names(agents: &mut [Agent]) {
 }
 
 fn agent_name(row: &Value, tab: Option<&Value>) -> String {
-    if let Some(name) = row["name"]
-        .as_str()
+    if let Some(name) = [&row["name"], &row["label"]]
+        .into_iter()
+        .filter_map(Value::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .find(|name| !name.is_empty())
     {
         return name.into();
     }
@@ -996,7 +1304,7 @@ mod tests {
         let methods: Vec<Value> = fixture.calls().into_iter().map(|c| c[0].clone()).collect();
         assert_eq!(
             methods,
-            ["agent.get", "agent.prompt", "pane.send_input"],
+            ["pane.get", "agent.prompt", "pane.send_input"],
             "Herdr refused the prompt before writing, so input is sent once"
         );
         assert_eq!(
@@ -1021,7 +1329,7 @@ mod tests {
             let calls: Vec<Value> = fixture
                 .calls()
                 .into_iter()
-                .filter(|c| c[0] != "agent.get")
+                .filter(|c| c[0] != "pane.get")
                 .collect();
             assert_eq!(
                 calls,

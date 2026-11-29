@@ -64,6 +64,8 @@ it("shows a terminal agent's replies in 会話 and points the sender there", asy
     terminal_id: props.terminal,
     name: "agy",
     workspace: "work",
+    workspace_id: "w1",
+    tab_id: "w1:t1",
     cwd: "/work",
     harness: "agy",
     status: "working",

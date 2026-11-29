@@ -7,7 +7,12 @@
 | 操作 | API |
 |---|---|
 | health / version | `GET /api/hello` |
-| Herdr 内の対象一覧 | `GET /api/agents` |
+| Herdr 内の pane の一覧 | `GET /api/agents` |
+| 起こせる agent の種類 | `GET /api/kinds` |
+| 新しい pane で agent を起こす | `POST /api/panes` |
+| pane を閉じる | `POST /api/panes/close` |
+| workspace を閉じる | `POST /api/workspaces/close` |
+| 名前を変える | `POST /api/rename` |
 | 対象 CLI の会話（native 履歴） | `GET /api/conversation?pane=<pane>&session=<session_id>` |
 | 会話の前後ページ | 同 URL に `before=<cursor>` または `after=<cursor>`（排他） |
 | 対象の端末の出力 | `GET /api/terminal?pane=<pane>&terminal=<terminal_id>&session=<session_id>`（任意で `from=<row>` または `to=<row>`） |
@@ -19,7 +24,7 @@
 
 ## 対象の一覧
 
-`GET /api/agents` は Herdr が agent として返す全ての相手を返します。各項目の `session_id` は Herdr の端末 ID と agent の種類から作る識別子で、送信・取得の宛先確認に使います。
+`GET /api/agents` は Herdr の全ての pane を `agents` に返します。agent の居ない pane は `harness` が空文字です。各項目の `session_id` は Herdr の端末 ID と agent の種類から作る識別子で、送信・取得の宛先確認に使います。`workspace_id`・`tab_id` が所属を示し、`workspaces`・`tabs`（`id`・`workspace_id`・`label`）が見出しです。
 `conversation` は返答の読み先です。`native` は `GET /api/conversation`（Codex・Claude Code で履歴の所在が Herdr に報告されている場合）、`terminal` は `GET /api/terminal` で読みます。`terminal` の相手に `/api/conversation` を呼ぶと `terminal_conversation`（409）を返します。
 `status` は Herdr の状態をそのまま返します。
 
@@ -55,6 +60,16 @@ Herdr が描画した端末の行を返します。行番号は Herdr が保持�
 
 - `POST /api/keys`: `{"pane_id":"w1:p3","session_id":"一覧の識別子","keys":["down","enter"]}`。名前は Herdr が解釈します（`enter`・`esc`・`up`・`shift+tab`・`ctrl+c`・`alt+x`・`f1`・`y` など）。1回に32個まで、空白・制御文字を含む名前は拒否します。
 - `POST /api/input`: `{"pane_id":"w1:p3","session_id":"一覧の識別子","text":"y","enter":false}`。`enter: false` は確定せずに打ち、`true` は文字のあとに Enter を押します。本文と同じ制限です。
+
+## pane と agent の管理
+
+いずれも送信と同じ Origin 検査を行います。
+
+- `GET /api/kinds`: Herdr の agent の一覧（`server.agent_manifests`）を `{"kinds":[...]}` で返します。`agent.start` はこれ以外の名前（`omp` など）も受けます。
+- `POST /api/panes`: `{"placement":{"kind":"workspace"},"cwd":"/abs/path","kind":"agy","name":null}`。`placement` は `{"kind":"tab","workspace_id":"w1"}`、`{"kind":"split","pane_id":"w1:p2","direction":"right"}`（`down` も可）も受けます。pane を作って `agent.start` を呼び、`{"pane_id":"w1:p3","started":true}` を返します。pane は作れて agent が起きなかった場合は `started: false` と Herdr の理由 `message` を返します（pane は残ります）。`name` が空なら `<種類>-<pane の番号>` です。
+- `POST /api/panes/close`: `{"pane_id":"w1:p3","session_id":"一覧の識別子"}`。成功は `{"status":"closed"}`。
+- `POST /api/workspaces/close`: `{"workspace_id":"w1","terminals":["一覧で見えていた terminal_id", ...]}`。今の pane の組と違えば `session_changed`（409）で閉じません。
+- `POST /api/rename`: `{"kind":"agent","pane_id":...,"session_id":...,"name":"..."}`、`{"kind":"pane",...,"label":"..."}`（空で既定に戻す）、`{"kind":"tab","tab_id":"w1:t1","label":"..."}`、`{"kind":"workspace","workspace_id":"w1","label":"..."}`。成功は `{"status":"renamed"}`。名前は1行・64文字まで。
 
 ## 画像の一時保存
 

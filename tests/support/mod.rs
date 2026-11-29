@@ -138,7 +138,110 @@ fn read_rows(state: &Value, params: &Value) -> String {
 }
 fn pane_info(state: &Value, row: &Value) -> Value {
     let total = rows(state).len().max(VIEWPORT_ROWS);
-    json!({"type":"pane_info","pane":{"pane_id":row["pane_id"],"terminal_id":row["terminal_id"],"scroll":{"offset_from_bottom":state["offset"],"max_offset_from_bottom":total - VIEWPORT_ROWS,"viewport_rows":VIEWPORT_ROWS}}})
+    let mut pane = row.clone();
+    pane["scroll"] = json!({"offset_from_bottom":state["offset"],"max_offset_from_bottom":total - VIEWPORT_ROWS,"viewport_rows":VIEWPORT_ROWS});
+    json!({"type":"pane_info","pane":pane})
+}
+
+/// Panes are `row` and `extra_rows`; closed ones stay in place, marked, so indexes hold.
+fn update_row(state: &mut Value, index: usize, row: Value) {
+    if index == 0 {
+        state["row"] = row;
+    } else {
+        state["extra_rows"][index - 1] = row;
+    }
+}
+fn new_pane(state: &mut Value, workspace: &str, tab: &str, cwd: &Value) -> Value {
+    let count = state["extra_rows"].as_array().map_or(0, Vec::len) + 1;
+    let row = json!({"pane_id":format!("{workspace}:p{}", count + 1),"terminal_id":format!("terminal-new-{count}"),"workspace_id":workspace,"tab_id":tab,"cwd":cwd,"agent_status":"unknown"});
+    if state["extra_rows"].as_array().is_none() {
+        state["extra_rows"] = json!([]);
+    }
+    state["extra_rows"]
+        .as_array_mut()
+        .expect("extra rows are an array")
+        .push(row.clone());
+    row
+}
+
+/// Methods that make, start, close or rename panes and their groups.
+fn manage(
+    state: &mut Value,
+    id: &Value,
+    method: &str,
+    params: &Value,
+    index: usize,
+    row: &Value,
+) -> Option<Reply> {
+    Some(match method {
+        "server.agent_manifests" => ok(
+            id,
+            &json!({"type":"agent_manifest_status","manifests":[{"agent":"claude"},{"agent":"agy"},{"agent":"grok"}]}),
+        ),
+        "workspace.create" => {
+            let pane = new_pane(state, "w9", "w9:t1", &params["cwd"]);
+            ok(id, &json!({"type":"workspace_created","root_pane":pane}))
+        }
+        "tab.create" => {
+            let workspace = params["workspace_id"].as_str().unwrap_or("w1").to_owned();
+            let pane = new_pane(
+                state,
+                &workspace,
+                &format!("{workspace}:t8"),
+                &params["cwd"],
+            );
+            ok(id, &json!({"type":"tab_created","root_pane":pane}))
+        }
+        "pane.split" => {
+            let pane = new_pane(state, "w1", "w1:t1", &params["cwd"]);
+            ok(id, &json!({"type":"pane_info","pane":pane}))
+        }
+        "agent.start" => {
+            if state["mode"] == "start-error" {
+                return Some(fail(id, "agent_start_timeout"));
+            }
+            let mut started = row.clone();
+            started["agent"] = params["kind"].clone();
+            started["name"] = params["name"].clone();
+            started["agent_status"] = json!("blocked");
+            update_row(state, index, started.clone());
+            ok(id, &json!({"type":"agent_started","agent":started}))
+        }
+        "pane.close" => {
+            let mut closed = row.clone();
+            closed["closed"] = json!(true);
+            update_row(state, index, closed);
+            ok(id, &json!({"type":"ok"}))
+        }
+        "workspace.close" => {
+            for index in 0..=state["extra_rows"].as_array().map_or(0, Vec::len) {
+                let pointer = if index == 0 {
+                    "/row".to_owned()
+                } else {
+                    format!("/extra_rows/{}", index - 1)
+                };
+                if let Some(row) = state.pointer_mut(&pointer)
+                    && row["workspace_id"] == params["workspace_id"]
+                {
+                    row["closed"] = json!(true);
+                }
+            }
+            ok(id, &json!({"type":"ok"}))
+        }
+        "agent.rename" | "pane.rename" => {
+            let mut renamed = row.clone();
+            let key = if method == "agent.rename" {
+                "name"
+            } else {
+                "label"
+            };
+            renamed[key] = params[key].clone();
+            update_row(state, index, renamed);
+            ok(id, &json!({"type":"ok"}))
+        }
+        "tab.rename" | "workspace.rename" => ok(id, &json!({"type":"ok"})),
+        _ => return None,
+    })
 }
 
 fn respond(state: &mut Value, request: &Value) -> Reply {
@@ -158,24 +261,42 @@ fn respond(state: &mut Value, request: &Value) -> Reply {
             .cloned(),
     );
     let target = params["target"].as_str().or(params["pane_id"].as_str());
-    let index = target.and_then(|target| agents.iter().position(|row| row["pane_id"] == target));
+    let index = target.and_then(|target| {
+        agents
+            .iter()
+            .position(|row| row["pane_id"] == target && row["closed"] != true)
+    });
     if target.is_some() && index.is_none() {
-        return fail(id, "agent_not_found");
+        return fail(id, "pane_not_found");
     }
     let index = index.unwrap_or(0);
     let row = agents[index].clone();
     let mode = state["mode"].as_str().unwrap_or_default().to_owned();
+    if let Some(reply) = manage(state, id, &method, &params, index, &row) {
+        return reply;
+    }
     match method.as_str() {
-        "session.snapshot" => ok(
-            id,
-            &json!({"type":"session_snapshot","snapshot":{"workspaces":state.get("workspaces").cloned().unwrap_or(json!([])),"tabs":state.get("tabs").cloned().unwrap_or(json!([])),"panes":[],"agents":agents}}),
-        ),
-        "agent.get" => {
-            let mut row = row;
+        "session.snapshot" => {
+            let panes: Vec<Value> = agents
+                .into_iter()
+                .filter(|row| row["closed"] != true)
+                .collect();
+            let reported: Vec<Value> = panes
+                .iter()
+                .filter(|row| row.get("agent").is_some())
+                .cloned()
+                .collect();
+            ok(
+                id,
+                &json!({"type":"session_snapshot","snapshot":{"workspaces":state.get("workspaces").cloned().unwrap_or(json!([])),"tabs":state.get("tabs").cloned().unwrap_or(json!([])),"panes":panes,"agents":reported}}),
+            )
+        }
+        "pane.get" => {
+            let mut info = pane_info(state, &row);
             if let Some(pane) = state.get("get_pane_id") {
-                row["pane_id"] = pane.clone();
+                info["pane"]["pane_id"] = pane.clone();
             }
-            ok(id, &json!({"type":"agent_info","agent":row}))
+            ok(id, &info)
         }
         "agent.prompt" => match mode.as_str() {
             "timeout" => Reply::Hang,
@@ -190,7 +311,6 @@ fn respond(state: &mut Value, request: &Value) -> Reply {
             }
             _ => ok(id, &json!({"type":"agent_prompted","agent":row})),
         },
-        "pane.get" => ok(id, &pane_info(state, &row)),
         "pane.send_keys" | "pane.send_text" | "pane.send_input" => ok(id, &json!({"type":"ok"})),
         "pane.scroll" => {
             let rows = rows(state);
@@ -209,11 +329,7 @@ fn respond(state: &mut Value, request: &Value) -> Reply {
                 "terminal-restart" => changed["terminal_id"] = json!("terminal-2"),
                 _ => {}
             }
-            if index == 0 {
-                state["row"] = changed;
-            } else {
-                state["extra_rows"][index - 1] = changed;
-            }
+            update_row(state, index, changed);
             if screen_mode == "oversized" {
                 return ok(
                     id,

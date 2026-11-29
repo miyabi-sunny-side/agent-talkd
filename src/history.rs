@@ -591,6 +591,8 @@ mod tests {
             pane_id: "w1:p2".into(),
             name: "test".into(),
             workspace: "w1".into(),
+            workspace_id: "w1".into(),
+            tab_id: "w1:t1".into(),
             cwd: "/tmp".into(),
             harness: harness.into(),
             status: "idle".into(),

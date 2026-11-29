@@ -574,6 +574,240 @@ fn any_agent_kind_receives_letters_and_its_replies_are_read_from_the_terminal() 
 }
 
 #[test]
+fn panes_without_agents_are_listed_and_agents_are_started_renamed_and_closed() {
+    let directory = tempfile::tempdir().expect("create HOME directory");
+    let shell = json!({"pane_id":"w1:p2","terminal_id":"terminal-shell","workspace_id":"w1","tab_id":"w1:t1","cwd":"/work","agent_status":"unknown","label":"build"});
+    let fixture = support::HerdrFixture::new(&shell);
+    fixture.update(|state| {
+        state["workspaces"] = json!([{"workspace_id":"w1","label":"home","number":1}]);
+        state["tabs"] = json!([{"tab_id":"w1:t1","workspace_id":"w1","label":"1","number":1}]);
+    });
+    let (_process, port) = start(&fixture, directory.path());
+    let (status, overview) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "{overview}");
+    let pane = &overview["agents"][0];
+    assert_eq!(
+        (
+            &pane["harness"],
+            &pane["name"],
+            &pane["workspace"],
+            &pane["conversation"]
+        ),
+        (
+            &json!(""),
+            &json!("build"),
+            &json!("home"),
+            &json!("terminal")
+        ),
+        "a shell pane is listed by its label: {pane}"
+    );
+    assert_eq!(overview["workspaces"][0]["id"], "w1", "{overview}");
+    assert_eq!(overview["tabs"][0]["id"], "w1:t1", "{overview}");
+    let token = pane["session_id"].as_str().expect("a pane has a token");
+    let letter = json!({"pane_id":"w1:p2","session_id":token,"body":"ls"});
+    assert_eq!(
+        request(port, "POST", "/api/messages", Some(&letter), "").1,
+        json!({"status":"submitted","via":"input"}),
+        "a pane without an agent receives typed input with Enter"
+    );
+    assert!(fixture.prompts().is_empty(), "no agent prompt for a shell");
+    assert_eq!(
+        request(port, "GET", "/api/kinds", None, "").1,
+        json!({"kinds":["claude","agy","grok"]}),
+        "agent kinds come from Herdr"
+    );
+    let made = start_in_each_placement(port, &fixture);
+    let starts: Vec<Value> = fixture
+        .calls()
+        .into_iter()
+        .filter(|call| call[0] == "agent.start")
+        .map(|call| json!([call[1]["kind"], call[1]["pane_id"], call[1]["name"]]))
+        .collect();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    assert_eq!(
+        starts[0],
+        json!(["agy", made[0], format!("agy-{}", &made[0][4..])])
+    );
+    let overview = request(port, "GET", "/api/agents", None, "").1;
+    let started = overview["agents"]
+        .as_array()
+        .and_then(|agents| agents.iter().find(|a| a["pane_id"] == made[2].as_str()))
+        .expect("the started agent is listed");
+    assert_eq!(
+        (&started["harness"], &started["status"]),
+        (&json!("agy"), &json!("blocked")),
+        "a start prompt shows as blocked: {started}"
+    );
+    rename_and_close(port, &fixture, &made, token, started);
+}
+
+/// Start an agy in a new workspace, a new tab and a split pane; return the new panes.
+fn start_in_each_placement(port: u16, fixture: &support::HerdrFixture) -> Vec<String> {
+    let mut made = Vec::new();
+    for placement in [
+        json!({"kind":"workspace"}),
+        json!({"kind":"tab","workspace_id":"w1"}),
+        json!({"kind":"split","pane_id":"w1:p2","direction":"right"}),
+    ] {
+        let body = json!({"placement":placement,"cwd":"/work/new","kind":"agy","name":null});
+        let (status, started) = request(port, "POST", "/api/panes", Some(&body), "");
+        assert_eq!(status, 200, "{placement}: {started}");
+        assert_eq!(started["started"], true, "{placement}: {started}");
+        made.push(started["pane_id"].as_str().expect("a new pane").to_owned());
+    }
+    let creates: Vec<Value> = fixture
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            call[0]
+                .as_str()
+                .is_some_and(|m| matches!(m, "workspace.create" | "tab.create" | "pane.split"))
+        })
+        .collect();
+    assert_eq!(
+        creates,
+        vec![
+            json!(["workspace.create", {"cwd":"/work/new"}]),
+            json!(["tab.create", {"workspace_id":"w1","cwd":"/work/new"}]),
+            json!(["pane.split", {"target_pane_id":"w1:p2","direction":"right","cwd":"/work/new"}]),
+        ],
+        "each placement makes its pane with Herdr"
+    );
+    made
+}
+
+fn rename_and_close(
+    port: u16,
+    fixture: &support::HerdrFixture,
+    made: &[String],
+    token: &str,
+    started: &Value,
+) {
+    let started_token = started["session_id"].as_str().expect("token").to_owned();
+    for (rename, method) in [
+        (
+            json!({"kind":"agent","pane_id":made[2],"session_id":started_token,"name":"reviewer"}),
+            "agent.rename",
+        ),
+        (
+            json!({"kind":"pane","pane_id":"w1:p2","session_id":token,"label":""}),
+            "pane.rename",
+        ),
+        (
+            json!({"kind":"tab","tab_id":"w1:t1","label":"work"}),
+            "tab.rename",
+        ),
+        (
+            json!({"kind":"workspace","workspace_id":"w1","label":"home 2"}),
+            "workspace.rename",
+        ),
+    ] {
+        assert_eq!(
+            request(port, "POST", "/api/rename", Some(&rename), "").1,
+            json!({"status":"renamed"}),
+            "{method}"
+        );
+        assert_eq!(
+            fixture.calls().last().map(|call| call[0].clone()),
+            Some(json!(method)),
+            "{rename}"
+        );
+    }
+    assert_eq!(
+        fixture.calls().last().map(|call| call[1].clone()),
+        Some(json!({"workspace_id":"w1","label":"home 2"})),
+        "the workspace label is passed verbatim"
+    );
+    let stale = json!({"kind":"pane","pane_id":"w1:p2","session_id":"other","label":"x"});
+    assert_eq!(
+        request(port, "POST", "/api/rename", Some(&stale), "").1["error"]["code"],
+        "session_changed",
+        "a stale pane is not renamed"
+    );
+    close_panes(port, fixture, made, &started_token);
+}
+
+fn close_panes(port: u16, fixture: &support::HerdrFixture, made: &[String], started_token: &str) {
+    let close = json!({"pane_id":made[2],"session_id":started_token});
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            "/api/panes/close",
+            Some(&close),
+            "Origin: https://unrelated.example\r\n"
+        )
+        .0,
+        403,
+        "cross-origin close is rejected"
+    );
+    assert_eq!(
+        request(port, "POST", "/api/panes/close", Some(&close), "").1,
+        json!({"status":"closed"}),
+        "the started pane closes"
+    );
+    let workspace = |terminals: Value| json!({"workspace_id":"w9","terminals":terminals});
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            "/api/workspaces/close",
+            Some(&workspace(json!(["terminal-other"]))),
+            ""
+        )
+        .1["error"]["code"],
+        "session_changed",
+        "a workspace whose panes changed is not closed"
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            "/api/workspaces/close",
+            Some(&workspace(json!(["terminal-new-1"]))),
+            ""
+        )
+        .1,
+        json!({"status":"closed"}),
+        "the new workspace closes with the panes the person saw"
+    );
+    let remaining: Vec<Value> = request(port, "GET", "/api/agents", None, "").1["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .map(|a| a["pane_id"].clone())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![json!("w1:p2"), json!(made[1])],
+        "closed panes leave the list"
+    );
+    fixture.update(|state| state["mode"] = json!("start-error"));
+    let body = json!({"placement":{"kind":"tab","workspace_id":"w1"},"cwd":"/work","kind":"agy","name":"x"});
+    let (status, failed) = request(port, "POST", "/api/panes", Some(&body), "");
+    assert_eq!(status, 200, "{failed}");
+    assert_eq!(
+        failed["started"], false,
+        "Herdr's reason is reported with the pane: {failed}"
+    );
+    assert!(
+        failed["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{failed}"
+    );
+    for invalid in [
+        json!({"placement":{"kind":"tab","workspace_id":"w1"},"cwd":"relative","kind":"agy","name":null}),
+        json!({"placement":{"kind":"split","pane_id":"w1:p2","direction":"up"},"cwd":"/w","kind":"agy","name":null}),
+        json!({"placement":{"kind":"tab","workspace_id":"w1"},"cwd":"/w","kind":"","name":null}),
+    ] {
+        assert_eq!(
+            request(port, "POST", "/api/panes", Some(&invalid), "").0,
+            400,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn images_are_stored_briefly_for_the_verified_session_only() {
     let home = tempfile::tempdir().unwrap();
     let row = json!({"pane_id":"w1:p2","terminal_id":"terminal-1","workspace_id":"w1","agent":"codex","agent_status":"idle","agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-a"}});

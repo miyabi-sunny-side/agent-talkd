@@ -1,11 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fetchAgents, fetchConversation, sendMessage } from "./api";
+import { fetchOverview, fetchConversation, sendMessage } from "./api";
 afterEach(() => vi.unstubAllGlobals());
 it("loads registered remote targets", async () => {
   const agent = {
     pane_id: "w:p",
     name: "codex",
     workspace: "work",
+    workspace_id: "w1",
+    tab_id: "w1:t1",
     cwd: "/work",
     harness: "codex",
     status: "busy",
@@ -13,9 +15,10 @@ it("loads registered remote targets", async () => {
     terminal_id: "t",
     conversation: "native",
   };
-  const fetcher = vi.fn().mockResolvedValue(Response.json({ agents: [agent] }));
+  const overview = { agents: [agent], workspaces: [], tabs: [] };
+  const fetcher = vi.fn().mockResolvedValue(Response.json(overview));
   vi.stubGlobal("fetch", fetcher);
-  expect(await fetchAgents()).toEqual([agent]);
+  expect(await fetchOverview()).toEqual(overview);
   expect(fetcher.mock.calls[0][0]).toBe("/api/agents");
 });
 it("rejects a conversation from a replaced session", async () => {
