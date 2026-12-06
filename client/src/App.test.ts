@@ -181,3 +181,86 @@ it("keeps a missing deep-link and explains its absence on mobile", async () => {
   await screen.findByText(/この agent は見つかりません/);
   expect(window.location.search).toBe("?pane=missing");
 });
+
+it("waits until a newly launched agent leaves unknown status before opening it", async () => {
+  let overviewCalls = 0;
+  const baseFetch = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/panes" && init?.method === "POST") {
+        return Response.json({ pane_id: "w1:p9", started: true });
+      }
+      if (path === "/api/agents") {
+        overviewCalls++;
+        const agentsList =
+          overviewCalls === 1
+            ? [agentA, agentB]
+            : overviewCalls === 2
+              ? [
+                  agentA,
+                  agentB,
+                  {
+                    ...agentA,
+                    pane_id: "w1:p9",
+                    terminal_id: "t9",
+                    name: "agy-9",
+                    harness: "agy",
+                    status: "unknown",
+                    session_id: "s9",
+                    conversation: "terminal",
+                    subagents: [],
+                  },
+                ]
+              : [
+                  agentA,
+                  agentB,
+                  {
+                    ...agentA,
+                    pane_id: "w1:p9",
+                    terminal_id: "t9",
+                    name: "agy-9",
+                    harness: "agy",
+                    status: "idle",
+                    session_id: "s9",
+                    conversation: "terminal",
+                    subagents: [],
+                  },
+                ];
+        return Response.json({
+          agents: agentsList,
+          workspaces: [{ id: "w1", workspace_id: "w1", label: "home-server" }],
+          tabs: [{ id: "w1:t1", workspace_id: "w1", label: "1" }],
+        });
+      }
+      if (path.startsWith("/api/terminal")) {
+        return Response.json({
+          pane_id: "w1:p9",
+          terminal_id: "t9",
+          session_id: "s9",
+          start: 0,
+          rows: ["ready"],
+          live: 0,
+          captured_at: Date.now(),
+        });
+      }
+      return baseFetch(path, init);
+    }),
+  );
+
+  render(App);
+  await screen.findByRole("heading", { name: "moca" });
+
+  await fireEvent.click(screen.getByRole("button", { name: /起動/ }));
+  const launchForm = await screen.findByRole("dialog", {
+    name: "新しい agent を起動",
+  });
+  const submitBtn = Array.from(launchForm.querySelectorAll("button")).find(
+    (btn) => btn.type === "submit",
+  )!;
+  await fireEvent.click(submitBtn);
+
+  await screen.findByRole("heading", { name: "agy-9" });
+  expect(overviewCalls).toBeGreaterThanOrEqual(3);
+  expect(window.location.search).toBe("?pane=w1%3Ap9");
+});

@@ -2576,3 +2576,46 @@ fn assert_task_server_outage_fallback(port: u16) {
         "ready_count omitted on outage"
     );
 }
+
+#[test]
+fn messages_endpoint_retries_agent_not_ready_and_falls_back_on_blocked() {
+    let directory = tempfile::tempdir().expect("create HOME directory");
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "terminal-new-agy",
+        "workspace_id": "w1",
+        "agent": "agy",
+        "agent_status": "unknown",
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    let (_process, port) = start(&fixture, directory.path());
+    let (status, agents) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "{agents}");
+    let token = agents["agents"][0]["session_id"]
+        .as_str()
+        .expect("listed agent has a session token");
+
+    fixture.update(|state| {
+        state["not_ready_remaining"] = json!(2);
+        state["status_after_ready"] = json!("idle");
+    });
+    let body = json!({"pane_id": "w1:p2", "session_id": token, "body": "起動直後の指示"});
+    let (status, reply) = request(port, "POST", "/api/messages", Some(&body), "");
+    assert_eq!(
+        status, 200,
+        "prompt succeeds after agent_not_ready: {reply}"
+    );
+    assert_eq!(reply, json!({"status": "submitted", "via": "prompt"}));
+
+    fixture.update(|state| {
+        state["row"]["agent_status"] = json!("unknown");
+        state["not_ready_remaining"] = json!(2);
+        state["status_after_ready"] = json!("blocked");
+    });
+    let (status, reply) = request(port, "POST", "/api/messages", Some(&body), "");
+    assert_eq!(
+        status, 200,
+        "falls back to input when blocked after agent_not_ready: {reply}"
+    );
+    assert_eq!(reply, json!({"status": "submitted", "via": "input"}));
+}

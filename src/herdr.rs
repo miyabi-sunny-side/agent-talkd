@@ -23,6 +23,9 @@ const MAX_KEYS: usize = 32;
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long Herdr may wait for a started CLI to become ready.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `send` retries when Herdr refuses a newly-started agent with `agent_not_ready`.
+const READY_WAIT: Duration = Duration::from_secs(8);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Herdr returns at most this many rows from its recent scrollback sources.
 const RECENT_ROWS: u64 = 1000;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
@@ -529,28 +532,30 @@ impl Herdr {
     /// # Errors
     /// Rejects changed sessions, invalid text, Herdr refusals, and failed acknowledgements.
     pub async fn send(&self, pane: &str, expected_session: &str, text: &str) -> Result<Delivery> {
+        self.send_within_ready_wait(
+            pane,
+            expected_session,
+            text,
+            READY_WAIT,
+            READY_POLL_INTERVAL,
+        )
+        .await
+    }
+
+    async fn send_within_ready_wait(
+        &self,
+        pane: &str,
+        expected_session: &str,
+        text: &str,
+        ready_wait: Duration,
+        poll_interval: Duration,
+    ) -> Result<Delivery> {
         validate_message(text)?;
-        let agent = self.get(pane).await?;
-        validate_destination(&agent, expected_session)?;
-        if agent.harness.is_empty() {
-            self.write(
-                "pane.send_input",
-                json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
-            )
-            .await?;
-            return Ok(Delivery::Input);
-        }
-        // Herdr resolves the live agent of this pane. It refuses a blocked agent before
-        // writing anything, so the same text can then be typed and entered exactly once.
-        let response = match self
-            .call(
-                "agent.prompt",
-                json!({"target":agent.pane_id,"text":text}),
-                true,
-            )
-            .await
-        {
-            Err(err) if is_code(&err, "blocked") => {
+        let deadline = tokio::time::Instant::now() + ready_wait;
+        loop {
+            let agent = self.get(pane).await?;
+            validate_destination(&agent, expected_session)?;
+            if agent.harness.is_empty() {
                 self.write(
                     "pane.send_input",
                     json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
@@ -558,17 +563,44 @@ impl Herdr {
                 .await?;
                 return Ok(Delivery::Input);
             }
-            response => response?,
-        };
-        if response["type"] != "agent_prompted"
-            || response["agent"]["terminal_id"] != agent.terminal_id
-        {
-            return Err(error(
-                "delivery_unknown",
-                "Herdr did not acknowledge input to the selected terminal",
-            ));
+            // Herdr resolves the live agent of this pane. It refuses a blocked or
+            // still-starting (`agent_not_ready`) agent before writing anything.
+            let response = match self
+                .call(
+                    "agent.prompt",
+                    json!({"target":agent.pane_id,"text":text}),
+                    true,
+                )
+                .await
+            {
+                Err(err) if is_code(&err, "blocked") => {
+                    self.write(
+                        "pane.send_input",
+                        json!({"pane_id":agent.pane_id,"text":text,"keys":["enter"]}),
+                    )
+                    .await?;
+                    return Ok(Delivery::Input);
+                }
+                Err(err) if is_code(&err, "agent_not_ready") => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(poll_interval.min(deadline - now)).await;
+                    continue;
+                }
+                response => response?,
+            };
+            if response["type"] != "agent_prompted"
+                || response["agent"]["terminal_id"] != agent.terminal_id
+            {
+                return Err(error(
+                    "delivery_unknown",
+                    "Herdr did not acknowledge input to the selected terminal",
+                ));
+            }
+            return Ok(Delivery::Prompt);
         }
-        Ok(Delivery::Prompt)
     }
 
     /// Press keys in the pane, in any agent state.
@@ -968,6 +1000,7 @@ const fn failure_code(mutating: bool) -> &'static str {
 fn api_error(err: &Value, mutating: bool) -> anyhow::Error {
     let code = match err["code"].as_str() {
         Some("agent_blocked") => "blocked",
+        Some("agent_not_ready") => "agent_not_ready",
         Some("agent_not_found" | "pane_not_found" | "target_not_found") => "unavailable",
         _ => failure_code(mutating),
     };
@@ -1643,5 +1676,124 @@ mod tests {
             assert_eq!(after_exit[0].name, agents[0].name);
             assert_eq!(after_exit[3].name, agents[4].name);
         }
+    }
+
+    #[tokio::test]
+    async fn retries_agent_not_ready_until_prompt_succeeds() {
+        let mut value = row();
+        value["agent"] = json!("agy");
+        value["agent_status"] = json!("unknown");
+        let fixture = support::HerdrFixture::new(&value);
+        fixture.update(|state| {
+            state["not_ready_remaining"] = json!(2);
+            state["status_after_ready"] = json!("idle");
+        });
+        let herdr = Herdr::new(fixture.socket());
+        let expected = parse_agent(&value).unwrap().session_id;
+        let via = herdr
+            .send_within_ready_wait(
+                "w1:p2",
+                &expected,
+                "起動直後の指示",
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(via, Delivery::Prompt);
+        assert_eq!(
+            fixture.prompts(),
+            vec![
+                json!({"target":"w1:p2","text":"起動直後の指示"}),
+                json!({"target":"w1:p2","text":"起動直後の指示"}),
+                json!({"target":"w1:p2","text":"起動直後の指示"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_terminal_input_if_agent_becomes_blocked_after_not_ready() {
+        let mut value = row();
+        value["agent"] = json!("agy");
+        value["agent_status"] = json!("unknown");
+        let fixture = support::HerdrFixture::new(&value);
+        fixture.update(|state| {
+            state["not_ready_remaining"] = json!(2);
+            state["status_after_ready"] = json!("blocked");
+        });
+        let herdr = Herdr::new(fixture.socket());
+        let expected = parse_agent(&value).unwrap().session_id;
+        let via = herdr
+            .send_within_ready_wait(
+                "w1:p2",
+                &expected,
+                "はい",
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(via, Delivery::Input);
+        let methods: Vec<Value> = fixture.calls().into_iter().map(|c| c[0].clone()).collect();
+        assert_eq!(
+            methods,
+            [
+                "pane.get",
+                "agent.prompt",
+                "pane.get",
+                "agent.prompt",
+                "pane.get",
+                "agent.prompt",
+                "pane.send_input",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_agent_not_ready_code_after_ready_wait_expires() {
+        let mut value = row();
+        value["agent"] = json!("agy");
+        value["agent_status"] = json!("unknown");
+        let fixture = support::HerdrFixture::new(&value);
+        fixture.update(|state| state["mode"] = json!("not-ready"));
+        let herdr = Herdr::new(fixture.socket());
+        let expected = parse_agent(&value).unwrap().session_id;
+        let err = herdr
+            .send_within_ready_wait(
+                "w1:p2",
+                &expected,
+                "まだ起動中",
+                Duration::from_millis(60),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), "agent_not_ready");
+    }
+
+    #[tokio::test]
+    async fn aborts_not_ready_retry_if_occupant_changes() {
+        let mut value = row();
+        value["agent"] = json!("agy");
+        value["agent_status"] = json!("unknown");
+        let fixture = support::HerdrFixture::new(&value);
+        fixture.update(|state| {
+            state["not_ready_remaining"] = json!(1);
+            state["terminal_after_not_ready"] = json!("terminal-replaced");
+        });
+        let herdr = Herdr::new(fixture.socket());
+        let expected = parse_agent(&value).unwrap().session_id;
+        let err = herdr
+            .send_within_ready_wait(
+                "w1:p2",
+                &expected,
+                "別端末へ誤爆しない",
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), "session_changed");
+        assert_eq!(fixture.prompts().len(), 1);
     }
 }

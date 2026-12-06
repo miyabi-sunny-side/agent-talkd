@@ -114,3 +114,37 @@ it("starts in observe mode, renders ANSI frames, and toggles observe <-> control
     text: "\r",
   });
 });
+
+it("shows observe-mode input guidance when typing in observe mode, while leaving Tab quiet", async () => {
+  render(RawTerminalPanel, {
+    pane: "w1:p1",
+    terminal: "t1",
+    session: "s1",
+    active: true,
+    available: true,
+    connected: true,
+    changed: false,
+  });
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  const ws = FakeWebSocket.instances[0]!;
+  ws.emit("message", {
+    data: JSON.stringify({
+      type: "terminal.mode",
+      pane_id: "w1:p1",
+      mode: "observe",
+      cols: 80,
+      rows: 24,
+    }),
+  });
+
+  const terminal = screen.getByTestId("raw-terminal-screen");
+  await fireEvent.keyDown(terminal, { key: "Tab" });
+  expect(screen.queryByText(/observe モード（閲覧専用）です/)).toBeNull();
+
+  await fireEvent.keyDown(terminal, { key: "a" });
+  await screen.findByText(
+    "observe モード（閲覧専用）です。入力するには『control 取得』を押すか、下の入力欄を使ってください",
+  );
+  expect(ws.sent).toHaveLength(0);
+});

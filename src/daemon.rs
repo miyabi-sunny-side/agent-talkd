@@ -1247,6 +1247,7 @@ fn adapter_error(error: &anyhow::Error) -> HttpResponse {
         "cursor_changed"
         | "session_changed"
         | "blocked"
+        | "agent_not_ready"
         | "unknown"
         | "unregistered"
         | "unsupported"

@@ -170,3 +170,186 @@ it("isolates pane.close inside the ⋮ overflow menu and shows only 2-choice ban
   );
   expect(onopencloseconfirm).toHaveBeenCalledTimes(1);
 });
+
+it("follows harness promotion from empty to agy on the same terminal without locking", async () => {
+  fetcher.mockImplementation(async (path: string) => {
+    if (path === "/api/messages")
+      return Response.json({ status: "submitted", via: "prompt" });
+    if (path.startsWith("/api/terminal")) {
+      const params = new URL(path, "http://localhost").searchParams;
+      return Response.json({
+        pane_id: params.get("pane") ?? "w1:p1",
+        terminal_id: params.get("terminal") ?? "t1",
+        session_id: params.get("session") ?? "s-shell",
+        start: 0,
+        rows: ["booting..."],
+        live: 0,
+        captured_at: Date.now(),
+      });
+    }
+    return Response.json({ status: "submitted" });
+  });
+
+  const shellAgent: Agent = {
+    ...agent,
+    harness: "",
+    status: "unknown",
+    session_id: "s-shell",
+    conversation: "terminal",
+    subagents: [],
+  };
+  const { rerender } = render(DetailPane, {
+    agent: shellAgent,
+    available: true,
+    connected: true,
+  });
+
+  const box = screen.getByRole("textbox", {
+    name: /指示本文/,
+  }) as HTMLTextAreaElement;
+  await fireEvent.input(box, { target: { value: "起動直後の指示" } });
+
+  await rerender({
+    agent: {
+      ...shellAgent,
+      harness: "agy",
+      status: "idle",
+      session_id: "s-agy",
+      name: "agy-1",
+    },
+    available: true,
+    connected: true,
+  });
+
+  expect(screen.queryByText(/別のセッション/)).toBeNull();
+  expect(box.value).toBe("起動直後の指示");
+  const sendBtn = screen.getByRole("button", {
+    name: "送信",
+  }) as HTMLButtonElement;
+  expect(sendBtn.disabled).toBe(false);
+
+  await fireEvent.click(sendBtn);
+  await screen.findByText(/送信を受け付けました/);
+  const msgCall = fetcher.mock.calls.find((c) => c[0] === "/api/messages");
+  expect(
+    JSON.parse((msgCall as unknown as [string, RequestInit])[1].body as string),
+  ).toEqual({
+    pane_id: "w1:p1",
+    session_id: "s-agy",
+    body: "起動直後の指示",
+  });
+});
+
+it("follows conversation promotion from terminal to native and fetches structured history", async () => {
+  fetcher.mockImplementation(async (path: string) => {
+    if (path.startsWith("/api/terminal")) {
+      return Response.json({
+        pane_id: "w1:p1",
+        terminal_id: "t1",
+        session_id: "s1",
+        start: 0,
+        rows: ["initial terminal output"],
+        live: 0,
+        captured_at: Date.now(),
+      });
+    }
+    if (path.startsWith("/api/conversation")) {
+      return Response.json({
+        pane_id: "w1:p1",
+        session_id: "s1",
+        messages: [
+          { id: "m1", role: "user", text: "こんにちは" },
+          { id: "m2", role: "assistant", text: "構造化会話へ昇格しました" },
+        ],
+        truncated: false,
+        older_cursor: null,
+        next_cursor: "c2",
+        has_more: false,
+      });
+    }
+    return Response.json({ status: "submitted" });
+  });
+
+  const terminalAgent: Agent = {
+    ...agent,
+    conversation: "terminal",
+    subagents: [],
+  };
+  const { rerender } = render(DetailPane, {
+    agent: terminalAgent,
+    available: true,
+    connected: true,
+  });
+  await screen.findByText("initial terminal output");
+
+  await rerender({
+    agent: { ...terminalAgent, conversation: "native" },
+    available: true,
+    connected: true,
+  });
+  await screen.findByText("構造化会話へ昇格しました");
+});
+
+it("offers one-click resync to a genuinely changed session without leaking the old draft", async () => {
+  fetcher.mockImplementation(async (path: string) => {
+    if (path === "/api/messages")
+      return Response.json({ status: "submitted", via: "prompt" });
+    if (path.startsWith("/api/conversation")) {
+      const params = new URL(path, "http://localhost").searchParams;
+      return Response.json({
+        pane_id: "w1:p1",
+        session_id: params.get("session") ?? "s1",
+        messages: [],
+        truncated: false,
+        older_cursor: null,
+        next_cursor: "c1",
+        has_more: false,
+      });
+    }
+    return Response.json({ status: "submitted" });
+  });
+
+  const { rerender } = render(DetailPane, {
+    agent,
+    available: true,
+    connected: true,
+  });
+  const box = screen.getByRole("textbox", {
+    name: /指示本文/,
+  }) as HTMLTextAreaElement;
+  await fireEvent.input(box, { target: { value: "旧セッションの下書き" } });
+
+  await rerender({
+    agent: { ...agent, terminal_id: "t-new", session_id: "s-new" },
+    available: true,
+    connected: true,
+  });
+  await screen.findByText(/別のセッション/);
+  expect(
+    (screen.getByRole("button", { name: "送信" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+
+  await fireEvent.click(
+    screen.getByRole("button", { name: "新しいセッションへ切替" }),
+  );
+  await waitFor(() => expect(screen.queryByText(/別のセッション/)).toBeNull());
+  expect(box.value).toBe("");
+  expect(
+    sessionStorage.getItem(
+      `agent-talkd:draft:${JSON.stringify(["w1:p1", "s1"])}`,
+    ),
+  ).toBe("旧セッションの下書き");
+
+  await fireEvent.input(box, { target: { value: "新しい宛先への指示" } });
+  await fireEvent.click(screen.getByRole("button", { name: "送信" }));
+  await screen.findByText(/送信を受け付けました/);
+  const msgCall = fetcher.mock.calls.find((c) => c[0] === "/api/messages");
+  expect(
+    JSON.parse((msgCall as unknown as [string, RequestInit])[1].body as string),
+  ).toEqual({
+    pane_id: "w1:p1",
+    session_id: "s-new",
+    body: "新しい宛先への指示",
+  });
+});

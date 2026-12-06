@@ -39,6 +39,7 @@
   let viewport: HTMLElement;
   let atBottom = true;
   let fetching = false;
+  let disposed = false;
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const canRead = $derived(
@@ -131,14 +132,17 @@
   }
   function schedule() {
     if (timer) clearTimeout(timer);
+    if (disposed) return;
     if (canRead)
       timer = setTimeout(() => {
         void poll().finally(schedule);
       }, 2000);
   }
   $effect(() => {
+    disposed = false;
     if (canRead) untrack(() => void poll().finally(schedule));
     return () => {
+      disposed = true;
       generation++;
       fetching = false;
       if (timer) clearTimeout(timer);

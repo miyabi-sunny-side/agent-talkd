@@ -64,25 +64,32 @@
     onopentheme?: () => void;
   } = $props();
 
-  const target = untrack(() => ({
-    pane: agent.pane_id,
-    terminal: agent.terminal_id,
-    session: agent.session_id,
-    name: agent.name,
-    harness: agent.harness,
-    conversation: agent.conversation,
-  }));
-  const draftKey = `agent-talkd:draft:${JSON.stringify([target.pane, target.session])}`;
+  let target = $state(
+    untrack(() => ({
+      pane: agent.pane_id,
+      terminal: agent.terminal_id,
+      session: agent.session_id,
+      name: agent.name,
+      harness: agent.harness,
+      conversation: agent.conversation,
+    })),
+  );
 
-  function loadDraft(): string {
+  function makeDraftKey(pane: string, session: string): string {
+    return `agent-talkd:draft:${JSON.stringify([pane, session])}`;
+  }
+
+  const draftKey = $derived(makeDraftKey(target.pane, target.session));
+
+  function loadDraft(key: string): string {
     try {
-      return sessionStorage.getItem(draftKey) ?? "";
+      return sessionStorage.getItem(key) ?? "";
     } catch {
       return "";
     }
   }
 
-  let draft = $state(loadDraft());
+  let draft = $state(loadDraft(untrack(() => draftKey)));
   let sending = $state(false);
   let approving = $state(false);
   let result = $state("");
@@ -125,7 +132,15 @@
   let touchStartY = 0;
   let touchEligible = false;
 
-  const changed = $derived(agent.session_id !== target.session);
+  const isHarnessPromotion = $derived(
+    agent.pane_id === target.pane &&
+      agent.terminal_id === target.terminal &&
+      target.harness === "" &&
+      agent.harness !== "",
+  );
+  const changed = $derived(
+    agent.session_id !== target.session && !isHarnessPromotion,
+  );
   const screenChanged = $derived(
     agent.terminal_id !== target.terminal || changed,
   );
@@ -136,7 +151,7 @@
   );
   const blockedReason = $derived(
     changed
-      ? "別のセッションに変わりました。下書きは以前の宛先に保管しています。一覧から開き直してください。"
+      ? "別のセッションに変わりました。下書きは以前の宛先に保管しています。"
       : !available
         ? "対象は退出しました。報告と下書きは保持しています。"
         : !connected
@@ -144,12 +159,128 @@
           : "",
   );
 
+  function resetConversationState() {
+    messages = [];
+    loaded = false;
+    historyError = "";
+    truncated = false;
+    olderCursor = null;
+    nextCursor = "";
+    pollCursor = "";
+    detached = false;
+    limited = false;
+    retryMode = "poll";
+    unread = false;
+    atBottom = true;
+    paging = false;
+    cursorChanged = false;
+    queued = undefined;
+  }
+
+  function resyncTarget() {
+    const nextKey = makeDraftKey(agent.pane_id, agent.session_id);
+    target = {
+      pane: agent.pane_id,
+      terminal: agent.terminal_id,
+      session: agent.session_id,
+      name: agent.name,
+      harness: agent.harness,
+      conversation: agent.conversation,
+    };
+    draft = loadDraft(nextKey);
+    resetConversationState();
+    result = "";
+    failed = false;
+    imageStatus = "";
+    imageFailed = false;
+    retryFile = null;
+  }
+
   $effect(() => {
+    if (
+      agent.pane_id === target.pane &&
+      agent.terminal_id === target.terminal &&
+      target.harness === "" &&
+      agent.harness !== ""
+    ) {
+      const oldKey = makeDraftKey(target.pane, target.session);
+      const promotedToNative =
+        target.conversation === "terminal" && agent.conversation === "native";
+      try {
+        sessionStorage.removeItem(oldKey);
+      } catch {
+        /* storage unavailable */
+      }
+      target = {
+        pane: agent.pane_id,
+        terminal: agent.terminal_id,
+        session: agent.session_id,
+        name: agent.name,
+        harness: agent.harness,
+        conversation: agent.conversation,
+      };
+      if (promotedToNative) resetConversationState();
+      return;
+    }
+    if (
+      agent.pane_id === target.pane &&
+      agent.terminal_id === target.terminal &&
+      agent.session_id === target.session &&
+      target.conversation === "terminal" &&
+      agent.conversation === "native"
+    ) {
+      target = {
+        ...target,
+        name: agent.name,
+        conversation: "native",
+      };
+      resetConversationState();
+      return;
+    }
+    if (
+      agent.pane_id === target.pane &&
+      agent.terminal_id === target.terminal &&
+      agent.session_id === target.session &&
+      agent.name !== target.name
+    ) {
+      target = {
+        ...target,
+        name: agent.name,
+      };
+    }
+  });
+
+  $effect(() => {
+    const key = draftKey;
     try {
-      if (draft) sessionStorage.setItem(draftKey, draft);
-      else sessionStorage.removeItem(draftKey);
+      if (draft) sessionStorage.setItem(key, draft);
+      else sessionStorage.removeItem(key);
     } catch {
       /* storage unavailable */
+    }
+  });
+
+  $effect(() => {
+    const key = draftKey;
+    inserters.set(key, insertPath);
+    return () => {
+      if (inserters.get(key) === insertPath) inserters.delete(key);
+    };
+  });
+
+  $effect(() => {
+    const isNative = target.conversation === "native";
+    const session = target.session;
+    const activeView = view;
+    if (isNative && activeView === "conversation" && session) {
+      untrack(() => {
+        if (timer) clearTimeout(timer);
+        void refresh().finally(schedule);
+      });
+    } else {
+      untrack(() => {
+        if (timer) clearTimeout(timer);
+      });
     }
   });
 
@@ -208,13 +339,18 @@
           : mode === "poll" && pollCursor
             ? { after: pollCursor }
             : {};
+    const reqPane = target.pane;
+    const reqSession = target.session;
     try {
-      const response = await fetchConversation(
-        target.pane,
-        target.session,
-        cursor,
-      );
-      if (disposed || changed || view !== "conversation") return;
+      const response = await fetchConversation(reqPane, reqSession, cursor);
+      if (
+        disposed ||
+        changed ||
+        view !== "conversation" ||
+        target.session !== reqSession ||
+        target.conversation !== "native"
+      )
+        return;
       const follow =
         !loaded ||
         mode === "latest" ||
@@ -315,13 +451,13 @@
     draft = appendPath(draft, path);
   }
 
-  function deliverPath(path: string) {
-    const live = inserters.get(draftKey);
+  function deliverPath(path: string, key: string) {
+    const live = inserters.get(key);
     if (live) return live(path);
     try {
       sessionStorage.setItem(
-        draftKey,
-        appendPath(sessionStorage.getItem(draftKey) ?? "", path),
+        key,
+        appendPath(sessionStorage.getItem(key) ?? "", path),
       );
     } catch {
       /* storage unavailable */
@@ -337,12 +473,18 @@
       return;
     }
     if (uploading || !target.session) return;
+    const uploadPane = target.pane;
+    const uploadSession = target.session;
+    const uploadDraftKey = draftKey;
     uploading = true;
     imageFailed = false;
     retryFile = null;
     imageStatus = "画像をアップロードしています…";
     try {
-      deliverPath(await uploadImage(target.pane, target.session, file));
+      deliverPath(
+        await uploadImage(uploadPane, uploadSession, file),
+        uploadDraftKey,
+      );
       if (disposed) return;
       imageStatus = "画像を本文に追加しました（24時間後に自動削除）。";
       await tick();
@@ -376,16 +518,19 @@
       !body.trim()
     )
       return;
+    const sendPane = target.pane;
+    const sendSession = target.session;
+    const sendDraftKey = draftKey;
     sending = true;
     result = "送信中です…";
     failed = false;
     try {
-      const via = await sendMessage(target.pane, target.session, body);
-      if (draft === body) {
+      const via = await sendMessage(sendPane, sendSession, body);
+      if (draft === body && draftKey === sendDraftKey) {
         draft = "";
         try {
-          if (sessionStorage.getItem(draftKey) === body)
-            sessionStorage.removeItem(draftKey);
+          if (sessionStorage.getItem(sendDraftKey) === body)
+            sessionStorage.removeItem(sendDraftKey);
         } catch {
           /* retain memory */
         }
@@ -434,9 +579,7 @@
 
   async function switchView(next: "conversation" | "terminal") {
     view = next;
-    if (timer) clearTimeout(timer);
     await tick();
-    if (view === "conversation") void refresh().finally(schedule);
   }
 
   function closeMenu() {
@@ -487,18 +630,18 @@
   });
 
   onMount(() => {
-    inserters.set(draftKey, insertPath);
-    void refresh();
-    schedule();
     const visibility = () => {
       if (timer) clearTimeout(timer);
-      if (document.visibilityState === "visible")
+      if (
+        document.visibilityState === "visible" &&
+        target.conversation === "native" &&
+        view === "conversation"
+      )
         void refresh().finally(schedule);
     };
     document.addEventListener("visibilitychange", visibility);
     return () => {
       disposed = true;
-      if (inserters.get(draftKey) === insertPath) inserters.delete(draftKey);
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
@@ -758,28 +901,37 @@
           {/if}
         </div>
       {/if}
-      <TerminalLog
-        bind:this={terminalLog}
-        bind:status={logStatus}
-        bind:behind={logBehind}
-        pane={target.pane}
-        terminal={target.terminal}
-        session={target.session}
-        active={view === "conversation"}
-        {available}
-        {connected}
-        changed={screenChanged}
-      >
-        <div class="stream-meta-line">
-          <span class="mono"
-            >{target.harness || "端末"} · {shortPath(agent.cwd)}</span
-          >
-        </div>
-        {#if blockedReason}
-          <p class="availability" role="status">{blockedReason}</p>
-        {/if}
-        <SubagentXray subagents={agent.subagents ?? []} />
-      </TerminalLog>
+      {#key target.session}
+        <TerminalLog
+          bind:this={terminalLog}
+          bind:status={logStatus}
+          bind:behind={logBehind}
+          pane={target.pane}
+          terminal={target.terminal}
+          session={target.session}
+          active={view === "conversation"}
+          {available}
+          {connected}
+          changed={screenChanged}
+        >
+          <div class="stream-meta-line">
+            <span class="mono"
+              >{target.harness || "端末"} · {shortPath(agent.cwd)}</span
+            >
+          </div>
+          {#if blockedReason}
+            <div class="availability availability-row" role="status">
+              <span>{blockedReason}</span>
+              {#if changed && available}
+                <button type="button" class="btn sm" onclick={resyncTarget}>
+                  新しいセッションへ切替
+                </button>
+              {/if}
+            </div>
+          {/if}
+          <SubagentXray subagents={agent.subagents ?? []} />
+        </TerminalLog>
+      {/key}
     {:else}
       {#if historyError || paging || limited || detached || unread || !atBottom}
         <div class="stream-status-strip">
@@ -835,7 +987,14 @@
             <span class="mono">{target.harness || "端末"} · {agent.cwd}</span>
           </div>
           {#if blockedReason}
-            <p class="availability" role="status">{blockedReason}</p>
+            <div class="availability availability-row" role="status">
+              <span>{blockedReason}</span>
+              {#if changed && available}
+                <button type="button" class="btn sm" onclick={resyncTarget}>
+                  新しいセッションへ切替
+                </button>
+              {/if}
+            </div>
           {/if}
 
           <SubagentXray subagents={agent.subagents ?? []} />
@@ -1047,15 +1206,30 @@
       </div>
     </form>
   {:else}
-    <RawTerminalPanel
-      pane={target.pane}
-      terminal={target.terminal}
-      session={target.session}
-      active={view === "terminal"}
-      {available}
-      {connected}
-      changed={screenChanged}
-    />
+    {#if blockedReason}
+      <div
+        class="availability availability-row terminal-availability"
+        role="status"
+      >
+        <span>{blockedReason}</span>
+        {#if changed && available}
+          <button type="button" class="btn sm" onclick={resyncTarget}>
+            新しいセッションへ切替
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {#key target.session}
+      <RawTerminalPanel
+        pane={target.pane}
+        terminal={target.terminal}
+        session={target.session}
+        active={view === "terminal"}
+        {available}
+        {connected}
+        changed={screenChanged}
+      />
+    {/key}
   {/if}
 </div>
 
@@ -1209,6 +1383,17 @@
     font-size: 11px;
     color: var(--muted);
     overflow-wrap: anywhere;
+  }
+  .availability-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .terminal-availability {
+    margin: 8px 12px 0;
+    flex-shrink: 0;
   }
   .user-text {
     margin: 8px 0 0;

@@ -278,6 +278,40 @@ fn manage(
     })
 }
 
+fn prompt_reply(state: &mut Value, id: &Value, mode: &str, index: usize, row: Value) -> Reply {
+    if let Some(remaining) = state["not_ready_remaining"].as_u64()
+        && remaining > 0
+    {
+        let next = remaining - 1;
+        state["not_ready_remaining"] = json!(next);
+        if next == 0 {
+            let mut updated = row;
+            if let Some(status) = state["status_after_ready"].as_str() {
+                updated["agent_status"] = json!(status);
+            }
+            if let Some(terminal) = state["terminal_after_not_ready"].as_str() {
+                updated["terminal_id"] = json!(terminal);
+            }
+            update_row(state, index, updated);
+        }
+        return fail(id, "agent_not_ready");
+    }
+    match mode {
+        "timeout" => Reply::Hang,
+        "oversized" => Reply::Raw(vec![b'x'; 4 * 1024 * 1024 + 1]),
+        "invalid-json" => Reply::Raw(b"not json\n".to_vec()),
+        "closed" => Reply::Close,
+        "not-ready" => fail(id, "agent_not_ready"),
+        _ if row["agent_status"] == "blocked" || mode == "blocked" => fail(id, "agent_blocked"),
+        "wrong-terminal" => {
+            let mut row = row;
+            row["terminal_id"] = json!("other-terminal");
+            ok(id, &json!({"type":"agent_prompted","agent":row}))
+        }
+        _ => ok(id, &json!({"type":"agent_prompted","agent":row})),
+    }
+}
+
 fn respond(state: &mut Value, request: &Value) -> Reply {
     let id = &request["id"];
     let method = request["method"].as_str().unwrap_or_default().to_owned();
@@ -332,19 +366,7 @@ fn respond(state: &mut Value, request: &Value) -> Reply {
             }
             ok(id, &info)
         }
-        "agent.prompt" => match mode.as_str() {
-            "timeout" => Reply::Hang,
-            "oversized" => Reply::Raw(vec![b'x'; 4 * 1024 * 1024 + 1]),
-            "invalid-json" => Reply::Raw(b"not json\n".to_vec()),
-            "closed" => Reply::Close,
-            _ if row["agent_status"] == "blocked" || mode == "blocked" => fail(id, "agent_blocked"),
-            "wrong-terminal" => {
-                let mut row = row;
-                row["terminal_id"] = json!("other-terminal");
-                ok(id, &json!({"type":"agent_prompted","agent":row}))
-            }
-            _ => ok(id, &json!({"type":"agent_prompted","agent":row})),
-        },
+        "agent.prompt" => prompt_reply(state, id, &mode, index, row),
         "pane.send_keys" | "pane.send_text" | "pane.send_input" => ok(id, &json!({"type":"ok"})),
         "pane.scroll" => {
             let rows = rows(state);

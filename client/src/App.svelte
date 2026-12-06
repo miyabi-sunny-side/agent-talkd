@@ -195,10 +195,16 @@
     starting = undefined;
     for (let attempt = 0; attempt < 20; attempt++) {
       await refreshOverview();
+      if (disposed) return;
       const listed = agents.find((agent) => agent.pane_id === pane);
-      if (listed && (!waitForAgent || listed.harness)) break;
+      if (
+        listed &&
+        (!waitForAgent || (listed.harness && listed.status !== "unknown"))
+      )
+        break;
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
+    if (disposed) return;
     navigate({ view: "agent", pane }, isDesktop ? "replace" : "push");
     route = { view: "agent", pane };
     fromRegistry = !isDesktop;

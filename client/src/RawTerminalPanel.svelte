@@ -250,7 +250,25 @@
   }
 
   function onTerminalKeydown(event: KeyboardEvent) {
-    if (mode !== "control" || wsState !== "open") return;
+    if (mode !== "control") {
+      if (
+        event.key === "Tab" ||
+        event.key === "Escape" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        !keyEventToTerminalText(event)
+      ) {
+        return;
+      }
+      if (wsState === "open") {
+        noticeKind = "info";
+        notice =
+          "observe モード（閲覧専用）です。入力するには『control 取得』を押すか、下の入力欄を使ってください";
+      }
+      return;
+    }
+    if (wsState !== "open") return;
     const text = keyEventToTerminalText(event);
     if (!text) return;
     event.preventDefault();
@@ -313,6 +331,7 @@
   }
 
   $effect(() => {
+    void session;
     if (canConnect) {
       untrack(() => connect());
     } else {
