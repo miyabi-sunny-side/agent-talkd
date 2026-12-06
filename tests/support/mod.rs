@@ -4,16 +4,19 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
 
 const VIEWPORT_ROWS: usize = 4;
 
+type Subscribers = Arc<Mutex<Vec<mpsc::Sender<Value>>>>;
+
 pub struct HerdrFixture {
     pub directory: tempfile::TempDir,
     state: Arc<Mutex<Value>>,
+    subscribers: Subscribers,
 }
 impl HerdrFixture {
     pub fn new(row: &Value) -> Self {
@@ -21,20 +24,32 @@ impl HerdrFixture {
         let listener =
             UnixListener::bind(directory.path().join("herdr.sock")).expect("bind fixture socket");
         let state = Arc::new(Mutex::new(json!({"row":row,"calls":[],"offset":0})));
+        let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::clone(&state);
+        let shared_subs = Arc::clone(&subscribers);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let state = Arc::clone(&shared);
-                thread::spawn(move || serve(stream, &state));
+                let subs = Arc::clone(&shared_subs);
+                thread::spawn(move || serve(stream, &state, &subs));
             }
         });
-        Self { directory, state }
+        Self {
+            directory,
+            state,
+            subscribers,
+        }
     }
     pub fn socket(&self) -> PathBuf {
         self.directory.path().join("herdr.sock")
     }
     pub fn update(&self, update: impl FnOnce(&mut Value)) {
         update(&mut self.state.lock().expect("fixture state lock"));
+        self.notify_subscribers(&json!({"event":"pane.updated","data":{"type":"pane_updated"}}));
+    }
+    pub fn notify_subscribers(&self, event: &Value) {
+        let mut subs = self.subscribers.lock().expect("fixture subscribers lock");
+        subs.retain(|tx| tx.send(event.clone()).is_ok());
     }
     pub fn state(&self) -> Value {
         self.state.lock().expect("fixture state lock").clone()
@@ -54,7 +69,7 @@ impl HerdrFixture {
     }
 }
 
-fn serve(stream: UnixStream, state: &Mutex<Value>) {
+fn serve(stream: UnixStream, state: &Mutex<Value>, subscribers: &Subscribers) {
     let mut line = String::new();
     let mut reader = BufReader::new(stream.try_clone().expect("clone fixture stream"));
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -62,6 +77,25 @@ fn serve(stream: UnixStream, state: &Mutex<Value>) {
     }
     let request: Value =
         serde_json::from_str(&line).expect("agent-talk sends one JSON request per line");
+    if request["method"] == "events.subscribe" {
+        let mut stream = stream;
+        let id = &request["id"];
+        let ack = json!({"id":id,"result":{"type":"subscription_started"}});
+        if writeln!(stream, "{ack}").is_err() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        subscribers
+            .lock()
+            .expect("fixture subscribers lock")
+            .push(tx);
+        for event in rx {
+            if writeln!(stream, "{event}").is_err() {
+                break;
+            }
+        }
+        return;
+    }
     let reply = respond(&mut state.lock().expect("fixture state lock"), &request);
     let mut stream = stream;
     match reply {

@@ -1,5 +1,7 @@
+mod agy;
 mod config;
 mod daemon;
+mod events;
 mod herdr;
 mod history;
 mod images;

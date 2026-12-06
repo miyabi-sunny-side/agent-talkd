@@ -62,7 +62,7 @@ pub enum Source {
     Terminal,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     pub pane_id: String,
     pub name: String,
@@ -73,7 +73,10 @@ pub struct Agent {
     pub cwd: String,
     /// Agent kind Herdr detected in the pane; empty for a pane without an agent.
     pub harness: String,
+    /// Synthesized true status (`blocked` > `subagent_running` > `working` > `done` > `idle`).
     pub status: String,
+    /// Raw status reported by Herdr before transcript synthesis.
+    pub herdr_status: String,
     /// Opaque identity of the agent occupying the terminal, derived from Herdr identifiers.
     pub session_id: String,
     pub conversation: Source,
@@ -81,9 +84,15 @@ pub struct Agent {
     // Keep the native Herdr field name in the observation API.
     #[allow(clippy::struct_field_names)]
     pub agent_session: Option<AgentSession>,
+    /// Child subagents aggregated from the native `agy` transcript, when available.
+    #[serde(default)]
+    pub subagents: Vec<crate::agy::SubagentSummary>,
+    /// Latest one-line summary preview extracted from the native `agy` transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Heading {
     pub id: String,
     pub workspace_id: String,
@@ -91,7 +100,7 @@ pub struct Heading {
 }
 
 /// Every pane Herdr reports, with the workspaces and tabs that head them.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overview {
     pub agents: Vec<Agent>,
     pub workspaces: Vec<Heading>,
@@ -778,6 +787,70 @@ impl Herdr {
         }
     }
 
+    /// Open a streaming `events.subscribe` connection to Herdr for global lifecycle
+    /// events and per-pane agent status transitions.
+    /// # Errors
+    /// Returns an error if Herdr cannot be reached or rejects the subscription.
+    pub async fn subscribe_events(&self, pane_ids: &[String]) -> Result<HerdrEventStream> {
+        let mut stream = tokio::time::timeout(CALL_TIMEOUT, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| error("unavailable", "Herdr did not accept the connection"))?
+            .map_err(|err| {
+                error(
+                    "unavailable",
+                    format!(
+                        "Cannot connect to Herdr at {}: {err}",
+                        self.socket.display()
+                    ),
+                )
+            })?;
+        let mut subscriptions = vec![
+            json!({"type":"workspace.created"}),
+            json!({"type":"workspace.closed"}),
+            json!({"type":"workspace.renamed"}),
+            json!({"type":"tab.created"}),
+            json!({"type":"tab.closed"}),
+            json!({"type":"tab.renamed"}),
+            json!({"type":"pane.created"}),
+            json!({"type":"pane.closed"}),
+            json!({"type":"pane.updated"}),
+            json!({"type":"pane.exited"}),
+            json!({"type":"pane.agent_detected"}),
+        ];
+        for pane_id in pane_ids {
+            subscriptions.push(json!({"type":"pane.agent_status_changed","pane_id":pane_id}));
+        }
+        let request = json!({
+            "id": "agent-talk-events",
+            "method": "events.subscribe",
+            "params": {"subscriptions": subscriptions}
+        });
+        let reader = tokio::time::timeout(CALL_TIMEOUT, async {
+            stream.write_all(format!("{request}\n").as_bytes()).await?;
+            let mut reader = BufReader::new(stream);
+            let mut ack = Vec::new();
+            (&mut reader)
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_until(b'\n', &mut ack)
+                .await?;
+            if ack.len() as u64 > MAX_RESPONSE_BYTES || !ack.ends_with(b"\n") {
+                bail!("Herdr subscription acknowledgement was incomplete");
+            }
+            let response: Value = serde_json::from_slice(&ack)
+                .context("Herdr returned invalid JSON for events.subscribe")?;
+            if let Some(err) = response.get("error") {
+                return Err(api_error(err, false));
+            }
+            if response["result"]["type"] != "subscription_started" {
+                bail!("Herdr did not confirm events.subscribe");
+            }
+            Ok(reader)
+        })
+        .await
+        .map_err(|_| error("unavailable", "Herdr events.subscribe timed out"))??;
+        Ok(HerdrEventStream { reader })
+    }
+
     async fn call(&self, method: &str, params: Value, mutating: bool) -> Result<Value> {
         self.call_within(method, params, mutating, CALL_TIMEOUT)
             .await
@@ -833,6 +906,35 @@ impl Herdr {
             .get("result")
             .cloned()
             .ok_or_else(|| error(failure_code(mutating), "Herdr response has no result"))
+    }
+}
+
+/// Active Herdr `events.subscribe` stream producing newline-delimited JSON event envelopes.
+pub struct HerdrEventStream {
+    reader: BufReader<UnixStream>,
+}
+
+impl HerdrEventStream {
+    /// Read the next Herdr event envelope, returning `Ok(None)` when the socket closes.
+    /// # Errors
+    /// Returns an error on I/O failure, oversized frame, or malformed JSON.
+    pub async fn next_event(&mut self) -> Result<Option<Value>> {
+        let mut line = Vec::new();
+        let read = (&mut self.reader)
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.len() as u64 > MAX_RESPONSE_BYTES {
+            bail!("Herdr event is too large");
+        }
+        if !line.ends_with(b"\n") {
+            return Ok(None);
+        }
+        let value: Value = serde_json::from_slice(&line)?;
+        Ok(Some(value))
     }
 }
 
@@ -918,7 +1020,7 @@ fn text_rows(text: &str, count: usize) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-fn validate_pane(pane: &str) -> Result<()> {
+pub fn validate_pane(pane: &str) -> Result<()> {
     // Herdr v0.7.5 src/workspace.rs uses this alphabet for both public numbers.
     const PUBLIC_ID_ALPHABET: &[u8] = b"123456789ABCDEFGHJKMNPQRSTVWXYZ0";
     let valid_number = |number: &str| {
@@ -973,10 +1075,8 @@ fn parse_agent(row: &Value) -> Result<Agent> {
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?;
     // A native transcript is read only where the CLI reported which one it writes.
-    let transcript = crate::history::transcript_root(&harness).is_some()
-        && agent_session.as_ref().is_some_and(|s| {
-            s.agent == harness && matches!(s.kind.as_str(), "id" | "path") && !s.value.is_empty()
-        });
+    let transcript =
+        crate::history::native_transcript_harness(&harness, agent_session.as_ref()).is_some();
     Ok(Agent {
         session_id: session_token(&terminal_id, &harness),
         pane_id,
@@ -991,6 +1091,7 @@ fn parse_agent(row: &Value) -> Result<Agent> {
             .unwrap_or("")
             .into(),
         harness,
+        herdr_status: status.clone(),
         status,
         conversation: if transcript {
             Source::Native
@@ -998,6 +1099,8 @@ fn parse_agent(row: &Value) -> Result<Agent> {
             Source::Terminal
         },
         agent_session,
+        subagents: Vec::new(),
+        preview: None,
     })
 }
 
@@ -1162,7 +1265,7 @@ mod tests {
             ("codex", false, Source::Terminal),
             ("agy", false, Source::Terminal),
             ("grok", false, Source::Terminal),
-            ("agy", true, Source::Terminal),
+            ("agy", true, Source::Native),
         ] {
             let mut value = row();
             value["agent"] = json!(harness);

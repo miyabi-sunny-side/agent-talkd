@@ -147,13 +147,21 @@ struct Point {
 
 const MAX_SCAN_ENTRIES: usize = 100_000;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallSummary {
+    pub name: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub id: String,
     pub role: String,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallSummary>,
 }
 #[derive(Debug, Serialize)]
 pub struct Conversation {
@@ -173,8 +181,28 @@ pub fn transcript_root(harness: &str) -> Option<&'static str> {
     match harness {
         "codex" => Some(".codex/sessions"),
         "claude" => Some(".claude/projects"),
+        "agy" => Some(".gemini/antigravity-cli/brain"),
         _ => None,
     }
+}
+
+/// Resolve the transcript harness for an agent + reported `agent_session`.
+#[must_use]
+pub fn native_transcript_harness<'a>(
+    harness: &'a str,
+    session: Option<&crate::herdr::AgentSession>,
+) -> Option<&'a str> {
+    let session = session?;
+    if !matches!(session.kind.as_str(), "id" | "path") || session.value.is_empty() {
+        return None;
+    }
+    if session.source == "herdr:antigravity_cli" || (harness == "agy" && session.agent == "agy") {
+        return Some("agy");
+    }
+    if transcript_root(harness).is_some() && session.agent == harness {
+        return Some(harness);
+    }
+    None
 }
 
 /// Synchronous bounded disk I/O; HTTP callers should use `spawn_blocking`.
@@ -200,16 +228,19 @@ pub fn read_page(agent: &Agent, home: &Path, page: &Page) -> Result<Conversation
             "This agent's replies are read from its terminal output",
         )
     };
-    let (Source::Native, Some(root), Some(session)) = (
+    let (Source::Native, Some(effective_harness), Some(session)) = (
         agent.conversation,
-        transcript_root(&agent.harness),
+        native_transcript_harness(&agent.harness, agent.agent_session.as_ref()),
         agent.agent_session.as_ref(),
     ) else {
         return Err(terminal());
     };
+    let Some(root) = transcript_root(effective_harness) else {
+        return Err(terminal());
+    };
     let root = home.join(root);
     let session_id = agent.session_id.clone();
-    let path = resolve_path(&root, &session.kind, &session.value)?;
+    let path = resolve_path(effective_harness, &root, &session.kind, &session.value)?;
     let expected_id = if session.kind == "id" {
         session.value.clone()
     } else {
@@ -231,7 +262,7 @@ pub fn read_page(agent: &Agent, home: &Path, page: &Page) -> Result<Conversation
         cursor.validate(&mut file, &metadata)?;
     }
     file.seek(SeekFrom::Start(0))?;
-    if agent.harness == "codex" {
+    if effective_harness == "codex" {
         let mut header = String::new();
         BufReader::new((&mut file).take(MAX_HEADER_BYTES)).read_line(&mut header)?;
         let value: Value =
@@ -273,7 +304,7 @@ pub fn read_page(agent: &Agent, home: &Path, page: &Page) -> Result<Conversation
     let mut bytes = vec![0; usize::try_from(end - start)?];
     file.read_exact(&mut bytes)?;
     let parsed = parse_page(
-        &agent.harness,
+        effective_harness,
         &expected_id,
         &bytes,
         start,
@@ -433,7 +464,7 @@ fn parse_page(
     }
 }
 
-fn resolve_path(root: &Path, kind: &str, value: &str) -> Result<PathBuf> {
+fn resolve_path(harness: &str, root: &Path, kind: &str, value: &str) -> Result<PathBuf> {
     let root = root
         .canonicalize()
         .context("Native session history directory is unavailable")?;
@@ -442,15 +473,27 @@ fn resolve_path(root: &Path, kind: &str, value: &str) -> Result<PathBuf> {
             .canonicalize()
             .context("Native transcript path is unavailable")?,
         "id" => {
-            if value.is_empty()
-                || value.len() > 128
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err(error("unregistered", "Invalid native session ID"));
+            if harness == "agy" {
+                if !crate::agy::is_valid_conversation_id(value) {
+                    return Err(error("unregistered", "Invalid native session ID"));
+                }
+                let candidate = root
+                    .join(value)
+                    .join(".system_generated/logs/transcript.jsonl");
+                candidate
+                    .canonicalize()
+                    .map_err(|_| error("unavailable", "Native transcript has not appeared yet"))?
+            } else {
+                if value.is_empty()
+                    || value.len() > 128
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(error("unregistered", "Invalid native session ID"));
+                }
+                find_session(&root, value)?
             }
-            find_session(&root, value)?
         }
         _ => return Err(error("unsupported", "Unsupported native session reference")),
     };
@@ -494,6 +537,9 @@ fn find_session(root: &Path, id: &str) -> Result<PathBuf> {
 }
 
 fn parse_message(harness: &str, value: &Value, offset: u64) -> Option<Message> {
+    if harness == "agy" {
+        return crate::agy::parse_conversation_message(value, offset);
+    }
     let message = match harness {
         "codex" if value["type"] == "response_item" && value["payload"]["type"] == "message" => {
             &value["payload"]
@@ -553,6 +599,7 @@ fn parse_message(harness: &str, value: &Value, offset: u64) -> Option<Message> {
         role: role.to_owned(),
         text,
         timestamp: value["timestamp"].as_str().map(str::to_owned),
+        tool_calls: Vec::new(),
     })
 }
 
@@ -596,6 +643,7 @@ mod tests {
             cwd: "/tmp".into(),
             harness: harness.into(),
             status: "idle".into(),
+            herdr_status: "idle".into(),
             session_id: "opaque-session".into(),
             conversation: crate::herdr::Source::Native,
             terminal_id: "terminal".into(),
@@ -605,6 +653,8 @@ mod tests {
                 kind: "id".into(),
                 value: id.into(),
             }),
+            subagents: Vec::new(),
+            preview: None,
         }
     }
 
@@ -872,11 +922,41 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let outside = home.path().join("other.jsonl");
         fs::write(&outside, "").unwrap();
-        assert!(resolve_path(&root, "path", outside.to_str().unwrap()).is_err());
+        assert!(resolve_path("codex", &root, "path", outside.to_str().unwrap()).is_err());
         fs::write(root.join("session-a.jsonl"), "").unwrap();
         fs::write(root.join("rollout-session-a.jsonl"), "").unwrap();
-        assert!(resolve_path(&root, "id", "session-a").is_err());
-        assert!(resolve_path(&root, "id", "../other").is_err());
+        assert!(resolve_path("codex", &root, "id", "session-a").is_err());
+        assert!(resolve_path("codex", &root, "id", "../other").is_err());
+    }
+
+    #[test]
+    fn agy_reads_structured_conversation_and_paginates() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T06:00:00Z\",\"content\":\"<USER_REQUEST>\\n状況確認\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T06:00:05Z\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/Cargo.toml\\\"\"}}]}\n",
+                "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T06:00:06Z\",\"content\":\"raw file output\"}\n",
+                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T06:00:10Z\",\"content\":\"問題ありません\"}\n"
+            ),
+        )
+        .unwrap();
+        let mut agy = agent("agy", "conv-1");
+        agy.agent_session.as_mut().unwrap().source = "herdr:antigravity_cli".into();
+        let page = read_page(&agy, home.path(), &Page::Latest).unwrap();
+        assert_eq!(page.messages.len(), 3, "user + tool summary + assistant");
+        assert_eq!(page.messages[0].role, "user");
+        assert_eq!(page.messages[0].text, "状況確認");
+        assert_eq!(page.messages[1].role, "assistant");
+        assert_eq!(page.messages[1].tool_calls.len(), 1);
+        assert_eq!(page.messages[1].tool_calls[0].name, "read_file");
+        assert_eq!(page.messages[2].role, "assistant");
+        assert_eq!(page.messages[2].text, "問題ありません");
     }
 
     #[test]

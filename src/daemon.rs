@@ -1,20 +1,35 @@
 //! Stateless HTTP console. Herdr owns destinations; each CLI owns its transcript.
-use std::{collections::BTreeMap, convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1,
+    Method, Request, Response, StatusCode,
+    body::{Body, Frame, Incoming, SizeHint},
+    header,
+    server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, broadcast::error::RecvError, mpsc},
+};
 
 use crate::{
     config::Config,
+    events::{self, EventHub},
     herdr::{Format, Herdr, Placement, Rename, Rows},
     history, images,
 };
@@ -24,10 +39,66 @@ mod embedded {
 }
 
 const MAX_BODY: usize = 64 * 1024;
-type HttpResponse = Response<Full<Bytes>>;
+const SSE_CHANNEL_CAPACITY: usize = 64;
+const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+
+struct SseStream {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for SseStream {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes))))
+    }
+}
+
+enum HttpBody {
+    Full(Full<Bytes>),
+    Stream(SseStream),
+}
+
+impl Body for HttpBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(full) => Pin::new(full).poll_frame(cx),
+            Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(_) => SizeHint::default(),
+        }
+    }
+}
+
+type HttpResponse = Response<HttpBody>;
 
 struct Console {
-    herdr: Herdr,
+    herdr: Arc<Herdr>,
+    events: EventHub,
     home: PathBuf,
     images: PathBuf,
     // Prevent two browser submissions from interleaving in a terminal input field.
@@ -43,8 +114,11 @@ pub async fn run(config: Config) -> Result<()> {
     let listener = TcpListener::bind(config.http_addr)
         .await
         .context("cannot bind HTTP listener")?;
+    let herdr = Arc::new(Herdr::new(config.herdr_socket));
+    let events = EventHub::start(Arc::clone(&herdr), config.home.clone());
     let console = Arc::new(Console {
-        herdr: Herdr::new(config.herdr_socket),
+        herdr,
+        events,
         images: images::directory(&config.home),
         home: config.home,
         input: Mutex::new(()),
@@ -95,10 +169,21 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
             StatusCode::OK,
             &json!({"name":"agent-talk","version":env!("CARGO_PKG_VERSION")}),
         ),
-        (&Method::GET, "/api/agents") => match console.herdr.list().await {
-            Ok(overview) => json_response(StatusCode::OK, &overview),
-            Err(error) => adapter_error(&error),
-        },
+        (&Method::GET, "/api/agents") => {
+            match events::fetch_enriched_overview(&console.herdr, &console.home).await {
+                Ok(overview) => json_response(StatusCode::OK, &overview),
+                Err(error) => adapter_error(&error),
+            }
+        }
+        (&Method::GET, "/api/events") => sse_events(&console).await,
+        (&Method::GET, path) if path.starts_with("/api/agents/") => {
+            agent_subroute(
+                &console,
+                &path["/api/agents/".len()..],
+                request.uri().query(),
+            )
+            .await
+        }
         (&Method::GET, "/api/kinds") => match console.herdr.kinds().await {
             Ok(kinds) => json_response(StatusCode::OK, &json!({"kinds":kinds})),
             Err(error) => adapter_error(&error),
@@ -755,8 +840,169 @@ fn response(status: StatusCode, mime: &str, body: Bytes) -> HttpResponse {
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "same-origin")
-        .body(Full::new(body))
+        .body(HttpBody::Full(Full::new(body)))
         .expect("static response headers are valid")
+}
+
+async fn agent_subroute(console: &Console, rest: &str, query: Option<&str>) -> HttpResponse {
+    if let Some((raw_id, tail)) = rest.split_once('/') {
+        if tail == "conversation" && !raw_id.is_empty() {
+            return agent_conversation(console, raw_id, query).await;
+        }
+        return error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません");
+    }
+    if rest.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません");
+    }
+    agent_detail(console, rest).await
+}
+
+async fn agent_detail(console: &Console, raw_id: &str) -> HttpResponse {
+    let Ok(pane_id) = decode(raw_id) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "宛先を確認してください",
+        );
+    };
+    if let Err(error) = crate::herdr::validate_pane(&pane_id) {
+        return adapter_error(&error);
+    }
+    let overview = match events::fetch_enriched_overview(&console.herdr, &console.home).await {
+        Ok(overview) => overview,
+        Err(error) => return adapter_error(&error),
+    };
+    match overview
+        .agents
+        .into_iter()
+        .find(|agent| agent.pane_id == pane_id)
+    {
+        Some(agent) => json_response(StatusCode::OK, &agent),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "指定されたペインが見つかりません",
+        ),
+    }
+}
+
+async fn agent_conversation(console: &Console, raw_id: &str, query: Option<&str>) -> HttpResponse {
+    let Ok(pane_id) = decode(raw_id) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "宛先を確認してください",
+        );
+    };
+    if let Err(error) = crate::herdr::validate_pane(&pane_id) {
+        return adapter_error(&error);
+    }
+    let Ok(query) = parse_query(query.unwrap_or_default()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "履歴取得の指定を確認してください",
+        );
+    };
+    if ["pane", "terminal", "from", "to", "format"]
+        .iter()
+        .any(|key| query.contains_key(*key))
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "履歴取得の指定を確認してください",
+        );
+    }
+    let agent = match console.herdr.get(&pane_id).await {
+        Ok(agent) => agent,
+        Err(error) => return adapter_error(&error),
+    };
+    if let Some(expected_session) = query.get("session")
+        && agent.session_id != *expected_session
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "session_changed",
+            "対象のセッションが変わりました。一覧から確認し直してください",
+        );
+    }
+    let pagination = if let Some(cursor) = query.get("before") {
+        history::Page::Before(cursor.clone())
+    } else if let Some(cursor) = query.get("after") {
+        history::Page::After(cursor.clone())
+    } else {
+        history::Page::Latest
+    };
+    let home = console.home.clone();
+    match tokio::task::spawn_blocking(move || history::read_page(&agent, &home, &pagination)).await
+    {
+        Ok(Ok(conversation)) => json_response(StatusCode::OK, &conversation),
+        Ok(Err(error)) => adapter_error(&error),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "history_unavailable",
+            "会話履歴を読み出せませんでした",
+        ),
+    }
+}
+
+async fn sse_events(console: &Console) -> HttpResponse {
+    let (initial, mut rx) = match console.events.subscribe_snapshot().await {
+        Ok(pair) => pair,
+        Err(error) => return adapter_error(&error),
+    };
+    let (tx, stream_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+    let herdr = Arc::clone(&console.herdr);
+    let home = console.home.clone();
+    tokio::spawn(async move {
+        if tx
+            .send(events::snapshot_event(&initial).format_sse())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so keepalive waits a full interval.
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                received = rx.recv() => {
+                    match received {
+                        Ok(frame) => {
+                            if tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            if let Ok(overview) = events::fetch_enriched_overview(&herdr, &home).await
+                                && tx.send(events::snapshot_event(&overview).format_sse()).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-accel-buffering", "no")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "same-origin")
+        .body(HttpBody::Stream(SseStream { rx: stream_rx }))
+        .expect("SSE response headers are valid")
 }
 
 fn static_response(path: &str) -> HttpResponse {

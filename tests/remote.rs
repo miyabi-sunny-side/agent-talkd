@@ -930,3 +930,473 @@ fn invalid_port_fails_before_starting_the_daemon() {
         assert!(stderr.contains("PORT"), "{stderr}");
     }
 }
+
+fn write_agy_transcript(home: &std::path::Path, id: &str, lines: &[Value]) -> std::path::PathBuf {
+    use std::fmt::Write as _;
+    let path = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(id)
+        .join(".system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(path.parent().expect("transcript parent"))
+        .expect("create transcript directory");
+    let mut body = String::new();
+    for line in lines {
+        let _ = writeln!(body, "{line}");
+    }
+    std::fs::write(&path, body).expect("write transcript");
+    path
+}
+
+fn seed_agy_fixture(home: &std::path::Path) -> std::path::PathBuf {
+    write_agy_transcript(
+        home,
+        "agy-parent-1",
+        &[
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:00Z",
+                "content": "<USER_REQUEST>\nビルドとテストを進めて\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:05Z",
+                "tool_calls": [
+                    {"name": "invoke_subagent", "args": {
+                        "Role": "\"Task Implementer\"",
+                        "Prompt": "\"実装を完走してください\"",
+                        "TypeName": "\"self\""
+                    }}
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:06Z",
+                "content": "Created the following subagent:\n{\n  \"conversationId\": \"agy-child-1\"\n}\n"
+            }),
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:07Z",
+                "content": "サブエージェントを起動しました。"
+            }),
+        ],
+    );
+    write_agy_transcript(
+        home,
+        "agy-child-1",
+        &[
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:06Z",
+                "content": "task prompt"
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:30Z",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"toolSummary": "\"Cargo test\""}}
+                ]
+            }),
+        ],
+    )
+}
+
+#[test]
+fn agy_transcript_subagents_status_and_conversation_endpoints() {
+    let home = tempfile::tempdir().expect("create temp HOME");
+    seed_agy_fixture(home.path());
+
+    let agy_row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "term-agy-1",
+        "workspace_id": "w1",
+        "agent": "agy",
+        "agent_status": "done",
+        "agent_session": {
+            "source": "herdr:antigravity_cli",
+            "agent": "agy",
+            "kind": "id",
+            "value": "agy-parent-1"
+        }
+    });
+    let missing_row = json!({
+        "pane_id": "w1:p3",
+        "terminal_id": "term-agy-2",
+        "workspace_id": "w1",
+        "agent": "agy",
+        "agent_status": "idle",
+        "agent_session": {
+            "source": "herdr:antigravity_cli",
+            "agent": "agy",
+            "kind": "id",
+            "value": "does-not-exist"
+        }
+    });
+    let fixture = support::HerdrFixture::new(&agy_row);
+    fixture.update(|state| state["extra_rows"] = json!([missing_row]));
+    let (_process, port) = start(&fixture, home.path());
+
+    let (status, overview) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "GET /api/agents succeeds: {overview}");
+    let first = &overview["agents"][0];
+    assert_eq!(
+        first["status"], "subagent_running",
+        "synthesized true status"
+    );
+    assert_eq!(first["herdr_status"], "done", "raw Herdr status preserved");
+    assert_eq!(
+        first["preview"], "サブエージェントを起動しました。",
+        "latest 1-line summary preview"
+    );
+    assert_eq!(
+        first["subagents"].as_array().map(Vec::len),
+        Some(1),
+        "1 subagent"
+    );
+    assert_eq!(
+        first["subagents"][0]["conversation_id"], "agy-child-1",
+        "child id"
+    );
+    assert_eq!(
+        first["subagents"][0]["role"], "Task Implementer",
+        "child role"
+    );
+    assert_eq!(first["subagents"][0]["status"], "running", "child running");
+    assert_eq!(
+        first["subagents"][0]["latest_tool"], "run_command: Cargo test",
+        "child latest tool"
+    );
+
+    let second = &overview["agents"][1];
+    assert_eq!(
+        second["status"], "idle",
+        "missing transcript keeps raw status"
+    );
+    assert_eq!(
+        second["subagents"],
+        json!([]),
+        "missing transcript has empty subagents"
+    );
+    assert_eq!(
+        second["conversation"], "terminal",
+        "missing transcript falls back to terminal"
+    );
+
+    let detail = assert_agy_detail_and_blocked(port, &fixture);
+    assert_agy_conversation_and_fallback(
+        port,
+        detail["session_id"].as_str().expect("session token"),
+        second["session_id"]
+            .as_str()
+            .expect("missing agent session"),
+    );
+}
+
+fn assert_agy_detail_and_blocked(port: u16, fixture: &support::HerdrFixture) -> Value {
+    // GET /api/agents/{id} works with both raw and percent-encoded pane IDs.
+    for path in ["/api/agents/w1:p2", "/api/agents/w1%3Ap2"] {
+        let (status, detail) = request(port, "GET", path, None, "");
+        assert_eq!(status, 200, "{path}: {detail}");
+        assert_eq!(
+            detail["status"], "subagent_running",
+            "{path}: synthesized status"
+        );
+        assert_eq!(detail["herdr_status"], "done", "{path}: raw status");
+        assert_eq!(
+            detail["subagents"][0]["status"], "running",
+            "{path}: child status"
+        );
+    }
+    assert_eq!(
+        request(port, "GET", "/api/agents/w9:p9", None, "").0,
+        404,
+        "absent pane returns 404"
+    );
+    assert_eq!(
+        request(port, "GET", "/api/agents/not-a-pane", None, "").0,
+        400,
+        "invalid pane returns 400"
+    );
+
+    // Blocked always takes priority over subagent_running.
+    fixture.update(|state| state["row"]["agent_status"] = json!("blocked"));
+    let (status, detail) = request(port, "GET", "/api/agents/w1:p2", None, "");
+    assert_eq!(status, 200, "blocked detail succeeds: {detail}");
+    assert_eq!(
+        detail["status"], "blocked",
+        "blocked beats subagent_running"
+    );
+    assert_eq!(detail["herdr_status"], "blocked", "raw status blocked");
+    detail
+}
+
+fn assert_agy_conversation_and_fallback(port: u16, agy_token: &str, missing_token: &str) {
+    // GET /api/agents/{id}/conversation returns structured agy conversation.
+    let (status, conv) = request(port, "GET", "/api/agents/w1:p2/conversation", None, "");
+    assert_eq!(status, 200, "conversation succeeds: {conv}");
+    assert_eq!(
+        conv["messages"].as_array().map(Vec::len),
+        Some(3),
+        "user + tool + reply"
+    );
+    assert_eq!(conv["messages"][0]["role"], "user", "first message is user");
+    assert_eq!(
+        conv["messages"][0]["text"], "ビルドとテストを進めて",
+        "stripped user text"
+    );
+    assert_eq!(
+        conv["messages"][1]["tool_calls"][0]["name"], "invoke_subagent",
+        "tool call summary present"
+    );
+    assert_eq!(
+        conv["messages"][2]["text"], "サブエージェントを起動しました。",
+        "assistant reply text"
+    );
+
+    // Existing /api/conversation?pane=...&session=... also reads agy structured conversation.
+    let (status, legacy_conv) = request(
+        port,
+        "GET",
+        &format!("/api/conversation?pane=w1%3Ap2&session={agy_token}"),
+        None,
+        "",
+    );
+    assert_eq!(
+        status, 200,
+        "legacy /api/conversation supports agy: {legacy_conv}"
+    );
+    assert_eq!(
+        legacy_conv["messages"].as_array().map(Vec::len),
+        Some(3),
+        "same 3 messages"
+    );
+
+    // Existing screen and keys endpoints continue working even when transcript is absent.
+    let (status, screen) = request(
+        port,
+        "GET",
+        &format!("/api/screen?pane=w1%3Ap3&terminal=term-agy-2&session={missing_token}"),
+        None,
+        "",
+    );
+    assert_eq!(
+        status, 200,
+        "screen stays readable when transcript is missing: {screen}"
+    );
+    let keys = json!({"pane_id":"w1:p3","session_id":missing_token,"keys":["enter"]});
+    assert_eq!(
+        request(port, "POST", "/api/keys", Some(&keys), "").0,
+        200,
+        "keys stay writable when transcript is missing"
+    );
+}
+
+struct SseReader {
+    reader: std::io::BufReader<TcpStream>,
+    chunked: bool,
+    buffer: String,
+}
+
+impl SseReader {
+    fn connect(port: u16) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect SSE");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set SSE timeout");
+        write!(
+            stream,
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .expect("write SSE request");
+        let mut reader = std::io::BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            let read = std::io::BufRead::read_line(&mut reader, &mut line).expect("read header");
+            assert!(read > 0, "SSE response ended before headers");
+            headers.push_str(&line);
+            if headers.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            headers.starts_with("HTTP/1.1 200"),
+            "SSE status 200: {headers}"
+        );
+        let lower = headers.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: text/event-stream"),
+            "SSE content-type: {headers}"
+        );
+        let chunked = lower.contains("transfer-encoding: chunked");
+        Self {
+            reader,
+            chunked,
+            buffer: String::new(),
+        }
+    }
+
+    fn read_more(&mut self) {
+        if self.chunked {
+            let mut size_line = String::new();
+            std::io::BufRead::read_line(&mut self.reader, &mut size_line).expect("read chunk size");
+            let size = usize::from_str_radix(size_line.trim(), 16).expect("parse hex chunk size");
+            assert!(size > 0, "unexpected EOF chunk on SSE stream");
+            let mut chunk = vec![0_u8; size];
+            self.reader.read_exact(&mut chunk).expect("read chunk body");
+            let mut crlf = [0_u8; 2];
+            self.reader.read_exact(&mut crlf).expect("read chunk crlf");
+            self.buffer
+                .push_str(&String::from_utf8(chunk).expect("UTF-8 SSE chunk"));
+        } else {
+            let mut line = String::new();
+            let read = std::io::BufRead::read_line(&mut self.reader, &mut line).expect("read SSE");
+            assert!(read > 0, "unexpected EOF on SSE stream");
+            self.buffer.push_str(&line);
+        }
+    }
+
+    fn next_event(&mut self) -> (String, Value) {
+        loop {
+            while let Some(pos) = self.buffer.find("\n\n") {
+                let frame = self.buffer[..pos].to_owned();
+                self.buffer.drain(..pos + 2);
+                let mut name = None;
+                let mut data = None;
+                for line in frame.lines() {
+                    if let Some(rest) = line.strip_prefix("event: ") {
+                        name = Some(rest.to_owned());
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data = Some(rest.to_owned());
+                    }
+                }
+                if let (Some(name), Some(data)) = (name, data) {
+                    let parsed: Value =
+                        serde_json::from_str(&data).expect("SSE data is valid JSON");
+                    return (name, parsed);
+                }
+            }
+            self.read_more();
+        }
+    }
+}
+
+#[test]
+fn sse_events_streams_snapshot_subagent_completion_and_blocked_transitions() {
+    let home = tempfile::tempdir().expect("create temp HOME");
+    let child_path = seed_agy_fixture(home.path());
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "term-agy-1",
+        "workspace_id": "w1",
+        "agent": "agy",
+        "agent_status": "done",
+        "agent_session": {
+            "source": "herdr:antigravity_cli",
+            "agent": "agy",
+            "kind": "id",
+            "value": "agy-parent-1"
+        }
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    let (_process, port) = start(&fixture, home.path());
+
+    let mut sse = SseReader::connect(port);
+    let (event, snapshot) = sse.next_event();
+    assert_eq!(event, "snapshot", "initial event is snapshot");
+    assert_eq!(
+        snapshot["agents"][0]["status"], "subagent_running",
+        "snapshot reflects running subagent"
+    );
+
+    // Complete the child subagent by appending its send_message + final response.
+    let mut child_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&child_path)
+        .expect("open child transcript");
+    writeln!(
+        child_file,
+        "{}",
+        json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T06:00:50Z",
+            "tool_calls": [
+                {"name": "send_message", "args": {"Recipient": "\"agy-parent-1\"", "Message": "\"実装完了\""}}
+            ]
+        })
+    )
+    .expect("append send_message");
+    writeln!(
+        child_file,
+        "{}",
+        json!({
+            "step_index": 6,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T06:00:51Z",
+            "content": "Done."
+        })
+    )
+    .expect("append final response");
+    drop(child_file);
+
+    let mut saw_subagent_done = false;
+    let mut saw_true_done = false;
+    for _ in 0..4 {
+        let (name, data) = sse.next_event();
+        if name == "subagent_updated" && data["subagents"][0]["status"] == "done" {
+            saw_subagent_done = true;
+            assert_eq!(data["subagents"][0]["summary"], "実装完了", "child summary");
+        }
+        if name == "agent_status"
+            && data["previous_status"] == "subagent_running"
+            && data["status"] == "done"
+        {
+            saw_true_done = true;
+        }
+        if saw_subagent_done && saw_true_done {
+            break;
+        }
+    }
+    assert!(
+        saw_subagent_done,
+        "received subagent_updated with done child"
+    );
+    assert!(
+        saw_true_done,
+        "received agent_status subagent_running -> done"
+    );
+
+    // Transition Herdr status to blocked and expect immediate agent_status event.
+    fixture.update(|state| state["row"]["agent_status"] = json!("blocked"));
+    let (name, data) = sse.next_event();
+    assert_eq!(name, "agent_status", "blocked triggers agent_status");
+    assert_eq!(data["status"], "blocked", "status transitioned to blocked");
+
+    // Add a second pane and expect agents_changed.
+    fixture.update(|state| {
+        state["extra_rows"] = json!([{
+            "pane_id": "w1:p9",
+            "terminal_id": "term-new",
+            "workspace_id": "w1",
+            "agent": "codex",
+            "agent_status": "working"
+        }]);
+    });
+    let (name, data) = sse.next_event();
+    assert_eq!(name, "agents_changed", "new pane triggers agents_changed");
+    assert_eq!(data["added"], json!(["w1:p9"]), "added pane reported");
+}
