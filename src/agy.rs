@@ -846,13 +846,49 @@ fn parse_system_message(content: &str) -> Option<(String, Option<String>, String
     Some((sender, timestamp, body.trim().to_owned()))
 }
 
+fn strip_trailing_block<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let trimmed = text.trim_end();
+    let before_close = trimmed.strip_suffix(close)?;
+    let open_idx = before_close.rfind(open)?;
+    Some(before_close[..open_idx].trim_end())
+}
+
+fn strip_leading_block<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let trimmed = text.trim_start();
+    let after_open = trimmed.strip_prefix(open)?;
+    let close_idx = after_open.find(close)?;
+    Some(after_open[close_idx + close.len()..].trim_start())
+}
+
+fn is_harness_system_message(text: &str) -> bool {
+    text.ends_with("</SYSTEM_MESSAGE>")
+        && (text.starts_with("<SYSTEM_MESSAGE>")
+            || text.starts_with("The following is a <SYSTEM_MESSAGE>"))
+}
+
 fn strip_user_request_tags(content: &str) -> String {
-    let trimmed = content.trim();
-    let inner = trimmed
+    let mut rest = content.trim();
+    while let Some(stripped) =
+        strip_trailing_block(rest, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>").or_else(
+            || strip_trailing_block(rest, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        )
+    {
+        rest = stripped;
+    }
+    while let Some(stripped) = strip_leading_block(rest, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>")
+    {
+        rest = stripped;
+    }
+    if let Some(inner) = rest
         .strip_prefix("<USER_REQUEST>")
-        .and_then(|rest| rest.strip_suffix("</USER_REQUEST>"))
-        .unwrap_or(trimmed);
-    inner.trim().to_owned()
+        .and_then(|s| s.strip_suffix("</USER_REQUEST>"))
+    {
+        return inner.trim().to_owned();
+    }
+    if is_harness_system_message(rest) {
+        return String::new();
+    }
+    rest.trim().to_owned()
 }
 
 fn unquote_agy_arg(value: &Value) -> Option<String> {
@@ -1448,6 +1484,190 @@ mod tests {
         assert_eq!(
             agent.subagents[0].status, "done",
             "killed child marked done"
+        );
+    }
+
+    #[test]
+    fn strip_user_request_tags_removes_outer_metadata_context_summary_and_settings() {
+        let with_metadata = "<USER_REQUEST>\nタスクを進めて\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T13:45:23+09:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(
+            strip_user_request_tags(with_metadata),
+            "タスクを進めて",
+            "strips trailing ADDITIONAL_METADATA and outer USER_REQUEST"
+        );
+
+        let with_settings = "<USER_REQUEST>\n一覧を出して\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T13:45:23+09:00.\n<PLAN>plan body</PLAN>\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`.\n</USER_SETTINGS_CHANGE>";
+        assert_eq!(
+            strip_user_request_tags(with_settings),
+            "一覧を出して",
+            "strips trailing USER_SETTINGS_CHANGE and ADDITIONAL_METADATA"
+        );
+
+        let with_context_summary = "<CONTEXT_SUMMARY>\n要約テキスト\n</CONTEXT_SUMMARY><USER_REQUEST>\n続きをお願いします\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T15:03:36+09:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(
+            strip_user_request_tags(with_context_summary),
+            "続きをお願いします",
+            "strips leading CONTEXT_SUMMARY and trailing ADDITIONAL_METADATA"
+        );
+
+        let with_context_summary_newline = "<CONTEXT_SUMMARY>\n要約に<USER_REQUEST>の話が出る\n</CONTEXT_SUMMARY>\n<USER_REQUEST>\n確認して\n</USER_REQUEST>";
+        assert_eq!(
+            strip_user_request_tags(with_context_summary_newline),
+            "確認して",
+            "strips leading CONTEXT_SUMMARY separated by newline even if summary mentions tags"
+        );
+    }
+
+    #[test]
+    fn strip_user_request_tags_preserves_inner_quoted_tags() {
+        let quoted_block = concat!(
+            "<USER_REQUEST>\n",
+            "```\n",
+            "<USER_REQUEST>\n",
+            "/compact\n",
+            "</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\n",
+            "The current local time is: 2026-12-06T21:36:14+09:00.\n",
+            "</ADDITIONAL_METADATA>\n",
+            "```\n\n",
+            "こんな風にタグが表示されるのって意図通りの仕様ですか？/compact\n",
+            "</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\n",
+            "The current local time is: 2026-12-06T21:36:55+09:00.\n",
+            "</ADDITIONAL_METADATA>"
+        );
+        let expected_block = concat!(
+            "```\n",
+            "<USER_REQUEST>\n",
+            "/compact\n",
+            "</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\n",
+            "The current local time is: 2026-12-06T21:36:14+09:00.\n",
+            "</ADDITIONAL_METADATA>\n",
+            "```\n\n",
+            "こんな風にタグが表示されるのって意図通りの仕様ですか？/compact"
+        );
+        assert_eq!(
+            strip_user_request_tags(quoted_block),
+            expected_block,
+            "inner fenced USER_REQUEST and ADDITIONAL_METADATA stay intact"
+        );
+
+        let only_quoted_request = "<USER_REQUEST>\n<USER_REQUEST>quoted</USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>";
+        assert_eq!(
+            strip_user_request_tags(only_quoted_request),
+            "<USER_REQUEST>quoted</USER_REQUEST>",
+            "strips only one outermost USER_REQUEST pair"
+        );
+
+        let trailing_quoted_metadata = "<USER_REQUEST>\n末尾引用:\n<ADDITIONAL_METADATA>inner</ADDITIONAL_METADATA>\n</USER_REQUEST>";
+        assert_eq!(
+            strip_user_request_tags(trailing_quoted_metadata),
+            "末尾引用:\n<ADDITIONAL_METADATA>inner</ADDITIONAL_METADATA>",
+            "inner ADDITIONAL_METADATA before closing USER_REQUEST stays intact"
+        );
+
+        let quoted_system_message = "<USER_REQUEST>\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>demo</SYSTEM_MESSAGE>\n</USER_REQUEST>";
+        assert_eq!(
+            strip_user_request_tags(quoted_system_message),
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>demo</SYSTEM_MESSAGE>",
+            "user quoting SYSTEM_MESSAGE inside USER_REQUEST is preserved"
+        );
+    }
+
+    #[test]
+    fn system_message_user_input_is_excluded_without_breaking_subagent_detection() {
+        let sys_user_input = json!({
+            "step_index": 5,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-06T12:00:00Z",
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T12:00:00Z sender=child-1 priority=MESSAGE_PRIORITY_HIGH content=`完了しました`\n</SYSTEM_MESSAGE>"
+        });
+        assert!(
+            parse_conversation_message(&sys_user_input, 50).is_none(),
+            "harness SYSTEM_MESSAGE USER_INPUT excluded from conversation messages"
+        );
+
+        let bare_sys_user_input = json!({
+            "step_index": 6,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-06T12:00:01Z",
+            "content": "<SYSTEM_MESSAGE>\nbackground task completed\n</SYSTEM_MESSAGE>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T21:00:01+09:00.\n</ADDITIONAL_METADATA>"
+        });
+        assert!(
+            parse_conversation_message(&bare_sys_user_input, 60).is_none(),
+            "bare SYSTEM_MESSAGE USER_INPUT with trailing metadata excluded"
+        );
+
+        // Verify parse_parent_transcript ignores SYSTEM_MESSAGE USER_INPUT for preview
+        // while keeping subagent completion detection from SYSTEM_MESSAGE entries intact.
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "parent-sys-msg";
+        let child_id = "child-sys-done";
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:00Z",
+                    "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nnoise\n</SYSTEM_MESSAGE>"
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:01Z",
+                    "content": "<USER_REQUEST>\n本来のユーザー発言\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T15:00:01+09:00.\n</ADDITIONAL_METADATA>"
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:02Z",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "\"Worker\"", "Prompt": "\"work\""}}
+                    ]
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:03Z",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_id}\"}}")
+                }),
+                json!({
+                    "step_index": 4,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:10Z",
+                    "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T06:00:10Z sender={child_id} priority=MESSAGE_PRIORITY_HIGH content=サブエージェント完了報告\n</SYSTEM_MESSAGE>")
+                }),
+            ],
+        );
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:00:20Z").expect("now");
+        let mut agent = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut agent, home.path(), now);
+
+        assert_eq!(
+            agent.preview.as_deref(),
+            Some("本来のユーザー発言"),
+            "preview skips SYSTEM_MESSAGE noise and uses cleaned user text"
+        );
+        assert_eq!(agent.status, "done", "subagent reply marks child done");
+        assert_eq!(agent.subagents.len(), 1, "one subagent tracked");
+        assert_eq!(
+            agent.subagents[0].status, "done",
+            "subagent completion detected via SYSTEM_MESSAGE entry"
+        );
+        assert_eq!(
+            agent.subagents[0].summary.as_deref(),
+            Some("サブエージェント完了報告"),
+            "subagent completion summary preserved"
         );
     }
 }
