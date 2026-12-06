@@ -12,6 +12,8 @@
 |---|---|---|---|
 | `PORT` | HTTP 待受ポート | 任意、未設定時 `5002` | ASCII 数字だけの `1`〜`65535`。空文字、空白・符号付き、範囲外、非 UTF-8 はエラーで起動停止。 |
 | `LOG_LEVEL` | stderr に出すログのレベル | 任意、未設定時 `info` | 小文字の `off` / `error` / `warn` / `info` / `debug` / `trace`。空文字、空白付き、大文字、モジュール別フィルター、非 UTF-8 など不正値は `info`。 |
+| `DATA_DIR` | スニペット・起動プリセット・紐付け JSON の保存先 | 任意、未設定時は `$XDG_DATA_HOME/agent-talk` または `$HOME/.local/share/agent-talk` | 空文字は未設定扱い。初回起動時に既定の `snippets.json` と `presets.json` を作成。 |
+| `TASK_SERVER_URL` | `task-server` の Streamable HTTP MCP エンドポイント（例: `http://127.0.0.1:5005/mcp`） | 任意、未設定時は未連携 | 空文字は未設定扱い。未設定・不正値・到達不可時もエラーにせず未連携／空として応答。 |
 
 旧 `AGENT_TALK_HTTP_ADDR` と `AGENT_TALK_HERDR_SOCKET` は参照しません。ログ設定も `AGENT_TALK_LOG_LEVEL` や `RUST_LOG` は参照せず、`LOG_LEVEL` のみです。廃止した設定への互換 fallback はありません。
 

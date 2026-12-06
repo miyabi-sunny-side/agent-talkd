@@ -90,6 +90,9 @@ pub struct Agent {
     /// Latest one-line summary preview extracted from the native `agy` transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Optional `task-server` binding and ready-task summary for this pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<crate::tasks::AgentTaskInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -637,9 +640,11 @@ impl Herdr {
         placement: &Placement,
         cwd: &str,
         kind: &str,
+        args: &[String],
         name: Option<&str>,
     ) -> Result<Launch> {
         validate_name(kind, false)?;
+        validate_args(args)?;
         if let Some(name) = name {
             validate_name(name, false)?;
         }
@@ -682,11 +687,20 @@ impl Herdr {
             .to_owned();
         let number = pane_id.split_once(":p").map_or("", |(_, n)| n);
         let name = name.map_or_else(|| format!("{kind}-{number}"), str::to_owned);
+        let mut start_params = json!({
+            "name": name,
+            "kind": kind,
+            "pane_id": pane_id,
+            "timeout_ms": START_TIMEOUT.as_millis()
+        });
+        if !args.is_empty() {
+            start_params["args"] = json!(args);
+        }
         // Herdr waits until the CLI is ready for input; a start prompt shows as blocked.
         let started = self
             .call_within(
                 "agent.start",
-                json!({"name":name,"kind":kind,"pane_id":pane_id,"timeout_ms":START_TIMEOUT.as_millis()}),
+                start_params,
                 true,
                 START_TIMEOUT + CALL_TIMEOUT,
             )
@@ -988,7 +1002,9 @@ pub fn validate_keys(keys: &[String]) -> Result<()> {
 }
 
 /// Names and labels are short, single-line text; `optional` allows clearing with "".
-fn validate_name(name: &str, optional: bool) -> Result<()> {
+/// # Errors
+/// Rejects empty (unless optional), overly long, or control-character names.
+pub fn validate_name(name: &str, optional: bool) -> Result<()> {
     if (!optional && name.trim().is_empty())
         || name.chars().count() > 64
         || name.chars().any(char::is_control)
@@ -996,6 +1012,23 @@ fn validate_name(name: &str, optional: bool) -> Result<()> {
         return Err(error(
             "invalid_input",
             "Names must be one line of at most 64 characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate extra CLI arguments passed to `agent.start`.
+/// # Errors
+/// Rejects too many arguments, empty/oversized arguments, or control characters.
+pub fn validate_args(args: &[String]) -> Result<()> {
+    if args.len() > 64
+        || args
+            .iter()
+            .any(|arg| arg.is_empty() || arg.len() > 1024 || arg.chars().any(char::is_control))
+    {
+        return Err(error(
+            "invalid_input",
+            "Launch arguments must be at most 64 single-line strings",
         ));
     }
     Ok(())
@@ -1106,6 +1139,7 @@ fn parse_agent(row: &Value) -> Result<Agent> {
         agent_session,
         subagents: Vec::new(),
         preview: None,
+        tasks: None,
     })
 }
 

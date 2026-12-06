@@ -991,6 +991,7 @@ mod tests {
             agent_session: session,
             subagents: Vec::new(),
             preview: None,
+            tasks: None,
         }
     }
 

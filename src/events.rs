@@ -16,6 +16,8 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use crate::{
     agy::{self, SubagentSummary},
     herdr::{Agent, Herdr, HerdrEventStream, Overview},
+    store::Store,
+    tasks::{self, TaskServerClient},
 };
 
 const BROADCAST_CAPACITY: usize = 256;
@@ -162,22 +164,42 @@ fn agent_metadata_changed(prev: &Agent, next: &Agent) -> bool {
         || prev.conversation != next.conversation
         || prev.agent_session != next.agent_session
         || prev.preview != next.preview
+        || prev.tasks != next.tasks
 }
 
-/// Fetch a Herdr overview and enrich every `agy` agent from its local transcript.
+/// Fetch a Herdr overview and enrich every `agy` agent from its local transcript
+/// plus optional `task-server` binding counts.
 /// # Errors
 /// Returns an error if Herdr cannot supply a session snapshot.
-pub async fn fetch_enriched_overview(herdr: &Herdr, home: &Path) -> Result<Overview> {
+pub async fn fetch_enriched_overview(
+    herdr: &Herdr,
+    home: &Path,
+    store: &Store,
+    task_client: &TaskServerClient,
+    fresh_tasks: bool,
+) -> Result<Overview> {
     let mut overview = herdr.list().await?;
     let home = home.to_path_buf();
     let now_secs = agy::now_epoch_secs();
-    let enriched = tokio::task::spawn_blocking(move || {
+    let mut enriched = tokio::task::spawn_blocking(move || {
         for agent in &mut overview.agents {
             agy::enrich_agent(agent, &home, now_secs);
         }
         overview
     })
     .await?;
+    let bindings = store.list_bindings();
+    if !bindings.is_empty() {
+        let snapshot = if fresh_tasks {
+            task_client.snapshot_fresh().await
+        } else {
+            task_client.snapshot_cached().await
+        };
+        let tabs = enriched.tabs.clone();
+        for agent in &mut enriched.agents {
+            agent.tasks = tasks::resolve_agent_tasks(agent, &tabs, &bindings, snapshot.as_ref());
+        }
+    }
     Ok(enriched)
 }
 
@@ -191,23 +213,35 @@ enum HubState {
 pub struct EventHub {
     herdr: Arc<Herdr>,
     home: PathBuf,
+    store: Arc<Store>,
+    tasks: Arc<TaskServerClient>,
     tx: broadcast::Sender<Bytes>,
     wake: Arc<Notify>,
+    refresh: Arc<Notify>,
     ready: Arc<Notify>,
     state: Arc<Mutex<HubState>>,
 }
 
 impl EventHub {
     #[must_use]
-    pub fn start(herdr: Arc<Herdr>, home: PathBuf) -> Self {
+    pub fn start(
+        herdr: Arc<Herdr>,
+        home: PathBuf,
+        store: Arc<Store>,
+        tasks: Arc<TaskServerClient>,
+    ) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let wake = Arc::new(Notify::new());
+        let refresh = Arc::new(Notify::new());
         let ready = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(HubState::Idle));
         let ctx = MonitorContext {
             herdr: Arc::clone(&herdr),
             home: home.clone(),
+            store: Arc::clone(&store),
+            tasks: Arc::clone(&tasks),
             tx: tx.clone(),
+            refresh: Arc::clone(&refresh),
             ready: Arc::clone(&ready),
             state: Arc::clone(&state),
         };
@@ -218,11 +252,18 @@ impl EventHub {
         Self {
             herdr,
             home,
+            store,
+            tasks,
             tx,
             wake,
+            refresh,
             ready,
             state,
         }
+    }
+
+    pub fn notify_changed(&self) {
+        self.refresh.notify_one();
     }
 
     /// Subscribe to live SSE frames and return the exact baseline `Overview` that
@@ -246,7 +287,14 @@ impl EventHub {
             match current {
                 Some(Ok(overview)) => return Ok((overview, rx)),
                 Some(Err(())) => {
-                    let overview = fetch_enriched_overview(&self.herdr, &self.home).await?;
+                    let overview = fetch_enriched_overview(
+                        &self.herdr,
+                        &self.home,
+                        &self.store,
+                        &self.tasks,
+                        false,
+                    )
+                    .await?;
                     return Ok((overview, rx));
                 }
                 None => {
@@ -263,7 +311,10 @@ type FileStamp = Option<(u64, i64, i64)>;
 struct MonitorContext {
     herdr: Arc<Herdr>,
     home: PathBuf,
+    store: Arc<Store>,
+    tasks: Arc<TaskServerClient>,
     tx: broadcast::Sender<Bytes>,
+    refresh: Arc<Notify>,
     ready: Arc<Notify>,
     state: Arc<Mutex<HubState>>,
 }
@@ -284,7 +335,9 @@ async fn monitor_loop(ctx: MonitorContext, wake: Arc<Notify>) {
             notified.await;
             continue;
         }
-        let Ok(current) = fetch_enriched_overview(&ctx.herdr, &ctx.home).await else {
+        let Ok(current) =
+            fetch_enriched_overview(&ctx.herdr, &ctx.home, &ctx.store, &ctx.tasks, false).await
+        else {
             *ctx.state.lock().await = HubState::Error;
             ctx.ready.notify_waiters();
             tokio::time::sleep(RECONNECT_BACKOFF).await;
@@ -322,6 +375,9 @@ async fn run_active_monitor(ctx: &MonitorContext, mut current: Overview) {
                     StreamStep::Idle => {}
                 }
             }
+            () = ctx.refresh.notified() => {
+                should_refresh = true;
+            }
             _ = tick.tick() => {
                 let next_stamps = collect_file_stamps(&current, &ctx.home).await;
                 if next_stamps != file_stamps {
@@ -340,7 +396,9 @@ async fn run_active_monitor(ctx: &MonitorContext, mut current: Overview) {
 
         if should_refresh {
             last_sync = Instant::now();
-            if let Ok(next) = fetch_enriched_overview(&ctx.herdr, &ctx.home).await {
+            if let Ok(next) =
+                fetch_enriched_overview(&ctx.herdr, &ctx.home, &ctx.store, &ctx.tasks, false).await
+            {
                 let events = diff_overviews(&current, &next);
                 *ctx.state.lock().await = HubState::Ready(next.clone());
                 for event in events {
@@ -444,6 +502,7 @@ mod tests {
             agent_session: None,
             subagents: Vec::new(),
             preview: None,
+            tasks: None,
         }
     }
 

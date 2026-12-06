@@ -21,6 +21,10 @@
 | キーを押す | `POST /api/keys` |
 | 文字を打つ | `POST /api/input` |
 | 手紙に添える画像の一時保存 | `POST /api/images?pane=<pane>&session=<session_id>` |
+| スニペット管理 | `GET / POST / PUT / DELETE /api/snippets`（`/{id}` 指定も可） |
+| 起動プリセット管理 | `GET / POST / PUT / DELETE /api/presets`（`/{id}` 指定も可） |
+| pane / タブと task-server ラベルの紐付け | `GET / PUT / DELETE /api/bindings`（`/{target}` 指定も可） |
+| task-server の候補・ready 件数・タスク要約 | `GET /api/tasks/summary`（任意で `project`・`tag`・`ready_only`） |
 
 ## 対象の一覧
 
@@ -66,7 +70,7 @@ Herdr が描画した端末の行を返します。行番号は Herdr が保持�
 いずれも送信と同じ Origin 検査を行います。
 
 - `GET /api/kinds`: Herdr の agent の一覧（`server.agent_manifests`）を `{"kinds":[...]}` で返します。`agent.start` はこれ以外の名前（`omp` など）も受けます。
-- `POST /api/panes`: `{"placement":{"kind":"workspace"},"cwd":"/abs/path","kind":"agy","name":null}`。`placement` は `{"kind":"tab","workspace_id":"w1"}`、`{"kind":"split","pane_id":"w1:p2","direction":"right"}`（`down` も可）も受けます。pane を作って `agent.start` を呼び、`{"pane_id":"w1:p3","started":true}` を返します。pane は作れて agent が起きなかった場合は `started: false` と Herdr の理由 `message` を返します（pane は残ります）。`name` が空なら `<種類>-<pane の番号>` です。
+- `POST /api/panes`: `{"placement":{"kind":"workspace"},"cwd":"/abs/path","kind":"agy","args":[],"name":null}`。`placement` は `{"kind":"tab","workspace_id":"w1"}`、`{"kind":"split","pane_id":"w1:p2","direction":"right"}`（`down` も可）も受けます。`preset_id` を渡すと保存済みの起動プリセット（`kind`・`cwd`・`args`）を補完し、個別指定した項目で上書きできます。pane を作って `agent.start` を呼び、`{"pane_id":"w1:p3","started":true}` を返します。pane は作れて agent が起きなかった場合は `started: false` と Herdr の理由 `message` を返します（pane は残ります）。`name` が空なら `<種類>-<pane の番号>` です。
 - `POST /api/panes/close`: `{"pane_id":"w1:p3","session_id":"一覧の識別子"}`。成功は `{"status":"closed"}`。
 - `POST /api/workspaces/close`: `{"workspace_id":"w1","terminals":["一覧で見えていた terminal_id", ...]}`。今の pane の組と違えば `session_changed`（409）で閉じません。
 - `POST /api/rename`: `{"kind":"agent","pane_id":...,"session_id":...,"name":"..."}`、`{"kind":"pane",...,"label":"..."}`（空で既定に戻す）、`{"kind":"tab","tab_id":"w1:t1","label":"..."}`、`{"kind":"workspace","workspace_id":"w1","label":"..."}`。成功は `{"status":"renamed"}`。名前は1行・64文字まで。
@@ -83,3 +87,12 @@ Herdr が描画した端末の行を返します。行番号は Herdr が保持�
 ## 会話のページ取得
 
 会話レスポンスの `older_cursor` は過去ページ（先頭なら `null`）、`next_cursor` はそのページの続きの取得に使います。`has_more` は要求方向に続きがあること、`pending_tail` は書きかけの末尾待ち、`truncated` は読み取れない記録の省略を表します。カーソルはその native 履歴専用です。ファイルの置換・縮小等で `cursor_changed`（409）になったら、表示中の会話を保持して直近を開き直します。native 履歴の通常の追記を前提とし、独立した会話の保存・再送は行いません。
+
+## スニペット・起動プリセット・task-server 紐付け
+
+設定はデータディレクトリ（既定 `$HOME/.local/share/agent-talk`）配下の `snippets.json`・`presets.json`・`bindings.json` に永続化します。書き込み系（`POST`・`PUT`・`DELETE`）は送信と同じ Origin 検査を行います。
+
+- `GET/POST/PUT/DELETE /api/snippets`（`PUT`/`DELETE` は `/api/snippets/{id}` も可）: `title`・`body`・`category`・`order` を保存し、本文内の `{{repo}}`・`{{branch}}`・`{{task}}` 等の差し込み変数名を `variables` として返します。初回起動時に実用的な既定スニペットを作成します。
+- `GET/POST/PUT/DELETE /api/presets`（`PUT`/`DELETE` は `/api/presets/{id}` も可）: `name`・`kind`・`args`・`cwd`・`label`・`order` を保存します。初回起動時に既定プリセットを作成し、`POST /api/panes` の `preset_id` から利用できます。
+- `GET/PUT/DELETE /api/bindings`（`PUT`/`DELETE` は `/api/bindings/{target}` も可）: `pane_id` または pane / タブ名（`target`）に対して `project`・`tag` を紐付けます。紐付けがある pane には `GET /api/agents` の各要素に `tasks`（`target`・`project`・`tag`・`linked`・`ready_count`・`active_count`・`ready_tasks`）を付与します。
+- `GET /api/tasks/summary`: 環境変数 `TASK_SERVER_URL`（Streamable HTTP MCP `/mcp`）が設定されている場合のみ `task-server` から `project` / `tag` 候補・各 `ready` 件数・タスク要約を返します。`?project=...&tag=...&ready_only=true` で絞り込めます。未設定や到達不可時も 500 にせず `configured` / `available` と空配列で `200 OK` を返します。

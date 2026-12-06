@@ -12,7 +12,9 @@ use tracing::level_filters::LevelFilter;
 pub struct Config {
     pub http_addr: SocketAddr,
     pub home: PathBuf,
+    pub data_dir: PathBuf,
     pub herdr_socket: PathBuf,
+    pub task_server_url: Option<String>,
     pub log_level: LevelFilter,
 }
 
@@ -21,6 +23,12 @@ impl Config {
         let home = PathBuf::from(env::var_os("HOME").context("HOME is required")?);
         let port = parse_port(env::var("PORT"))?;
         let http_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let data_dir =
+            resolve_data_dir(&home, env::var_os("DATA_DIR"), env::var_os("XDG_DATA_HOME"));
+        let task_server_url = env::var("TASK_SERVER_URL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         Ok(Self {
             http_addr,
             herdr_socket: herdr_socket(
@@ -28,7 +36,9 @@ impl Config {
                 env::var_os("HERDR_SOCKET_PATH"),
                 env::var_os("HERDR_SESSION"),
             ),
+            data_dir,
             home,
+            task_server_url,
             log_level: match env::var("LOG_LEVEL").as_deref() {
                 Ok("off") => LevelFilter::OFF,
                 Ok("error") => LevelFilter::ERROR,
@@ -38,6 +48,21 @@ impl Config {
                 _ => LevelFilter::INFO,
             },
         })
+    }
+}
+
+fn resolve_data_dir(
+    home: &Path,
+    data_dir: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+) -> PathBuf {
+    match (
+        data_dir.filter(|s| !s.is_empty()),
+        xdg_data_home.filter(|s| !s.is_empty()),
+    ) {
+        (Some(dir), _) => dir.into(),
+        (None, Some(xdg)) => PathBuf::from(xdg).join("agent-talk"),
+        (None, None) => home.join(".local/share/agent-talk"),
     }
 }
 
@@ -104,5 +129,30 @@ mod tests {
         for port in [1, 5002, 65535] {
             assert_eq!(parse_port(Ok(port.to_string())).unwrap(), port);
         }
+    }
+
+    #[test]
+    fn data_dir_prefers_explicit_then_xdg_then_home_local_share() {
+        let home = std::path::Path::new("/home/user");
+        assert_eq!(
+            resolve_data_dir(home, None, None),
+            PathBuf::from("/home/user/.local/share/agent-talk"),
+            "defaults to ~/.local/share/agent-talk"
+        );
+        assert_eq!(
+            resolve_data_dir(home, None, Some("/var/data".into())),
+            PathBuf::from("/var/data/agent-talk"),
+            "uses XDG_DATA_HOME/agent-talk when set"
+        );
+        assert_eq!(
+            resolve_data_dir(home, Some("/srv/talk".into()), Some("/var/data".into())),
+            PathBuf::from("/srv/talk"),
+            "DATA_DIR overrides XDG_DATA_HOME"
+        );
+        assert_eq!(
+            resolve_data_dir(home, Some("".into()), Some("".into())),
+            PathBuf::from("/home/user/.local/share/agent-talk"),
+            "empty env vars are treated as unset"
+        );
     }
 }

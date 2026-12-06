@@ -32,6 +32,8 @@ use crate::{
     events::{self, EventHub},
     herdr::{Format, Herdr, Placement, Rename, Rows},
     history, images,
+    store::{BindingInput, PresetInput, SnippetInput, Store, StoreError},
+    tasks::TaskServerClient,
     terminal_ws::{self, ControlRegistry},
 };
 
@@ -99,6 +101,8 @@ type HttpResponse = Response<HttpBody>;
 
 struct Console {
     herdr: Arc<Herdr>,
+    store: Arc<Store>,
+    tasks: Arc<TaskServerClient>,
     events: EventHub,
     controls: Arc<ControlRegistry>,
     home: PathBuf,
@@ -116,10 +120,19 @@ pub async fn run(config: Config) -> Result<()> {
     let listener = TcpListener::bind(config.http_addr)
         .await
         .context("cannot bind HTTP listener")?;
+    let store = Arc::new(Store::open(config.data_dir, &config.home)?);
+    let tasks = Arc::new(TaskServerClient::new(config.task_server_url));
     let herdr = Arc::new(Herdr::new(config.herdr_socket));
-    let events = EventHub::start(Arc::clone(&herdr), config.home.clone());
+    let events = EventHub::start(
+        Arc::clone(&herdr),
+        config.home.clone(),
+        Arc::clone(&store),
+        Arc::clone(&tasks),
+    );
     let console = Arc::new(Console {
         herdr,
+        store,
+        tasks,
         events,
         controls: Arc::new(ControlRegistry::new()),
         images: images::directory(&config.home),
@@ -176,7 +189,15 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
             &json!({"name":"agent-talk","version":env!("CARGO_PKG_VERSION")}),
         ),
         (&Method::GET, "/api/agents") => {
-            match events::fetch_enriched_overview(&console.herdr, &console.home).await {
+            match events::fetch_enriched_overview(
+                &console.herdr,
+                &console.home,
+                &console.store,
+                &console.tasks,
+                true,
+            )
+            .await
+            {
                 Ok(overview) => json_response(StatusCode::OK, &overview),
                 Err(error) => adapter_error(&error),
             }
@@ -184,6 +205,53 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
         (&Method::GET, "/api/events") => sse_events(&console).await,
         (&Method::GET, path) if path.starts_with("/api/agents/") => {
             agent_subroute(&console, request).await
+        }
+        (&Method::GET, "/api/snippets") => json_response(
+            StatusCode::OK,
+            &json!({"snippets": console.store.list_snippets()}),
+        ),
+        (&Method::POST, "/api/snippets") => snippets_create(&console, request).await,
+        (&Method::PUT, "/api/snippets") => snippets_update(&console, None, request).await,
+        (&Method::PUT, path) if path.starts_with("/api/snippets/") => {
+            let raw_id = path["/api/snippets/".len()..].to_owned();
+            snippets_update(&console, Some(&raw_id), request).await
+        }
+        (&Method::DELETE, "/api/snippets") => snippets_delete(&console, None, request).await,
+        (&Method::DELETE, path) if path.starts_with("/api/snippets/") => {
+            let raw_id = path["/api/snippets/".len()..].to_owned();
+            snippets_delete(&console, Some(&raw_id), request).await
+        }
+        (&Method::GET, "/api/presets") => json_response(
+            StatusCode::OK,
+            &json!({"presets": console.store.list_presets()}),
+        ),
+        (&Method::POST, "/api/presets") => presets_create(&console, request).await,
+        (&Method::PUT, "/api/presets") => presets_update(&console, None, request).await,
+        (&Method::PUT, path) if path.starts_with("/api/presets/") => {
+            let raw_id = path["/api/presets/".len()..].to_owned();
+            presets_update(&console, Some(&raw_id), request).await
+        }
+        (&Method::DELETE, "/api/presets") => presets_delete(&console, None, request).await,
+        (&Method::DELETE, path) if path.starts_with("/api/presets/") => {
+            let raw_id = path["/api/presets/".len()..].to_owned();
+            presets_delete(&console, Some(&raw_id), request).await
+        }
+        (&Method::GET, "/api/bindings") => json_response(
+            StatusCode::OK,
+            &json!({"bindings": console.store.list_bindings()}),
+        ),
+        (&Method::PUT, "/api/bindings") => bindings_put(&console, None, request).await,
+        (&Method::PUT, path) if path.starts_with("/api/bindings/") => {
+            let raw_target = path["/api/bindings/".len()..].to_owned();
+            bindings_put(&console, Some(&raw_target), request).await
+        }
+        (&Method::DELETE, "/api/bindings") => bindings_delete(&console, None, request).await,
+        (&Method::DELETE, path) if path.starts_with("/api/bindings/") => {
+            let raw_target = path["/api/bindings/".len()..].to_owned();
+            bindings_delete(&console, Some(&raw_target), request).await
+        }
+        (&Method::GET, "/api/tasks/summary") => {
+            tasks_summary(&console, request.uri().query()).await
         }
         (&Method::GET, "/api/kinds") => match console.herdr.kinds().await {
             Ok(kinds) => json_response(StatusCode::OK, &json!({"kinds":kinds})),
@@ -495,8 +563,15 @@ async fn keys(console: &Console, request: Request<Incoming>) -> HttpResponse {
 #[serde(deny_unknown_fields)]
 struct Start {
     placement: Placement,
-    cwd: String,
-    kind: String,
+    #[serde(default)]
+    preset_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
     name: Option<String>,
 }
 
@@ -505,13 +580,57 @@ async fn start(console: &Console, request: Request<Incoming>) -> HttpResponse {
         Ok(start) => start,
         Err(response) => return response,
     };
+    let preset = if let Some(preset_id) = start
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let Some(found) = console.store.get_preset(preset_id) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "指定された起動プリセットが見つかりません",
+            );
+        };
+        Some(found)
+    } else {
+        None
+    };
+    let Some(kind) = start
+        .kind
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| preset.as_ref().map(|item| item.kind.clone()))
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "CLI 種別または起動プリセットを指定してください",
+        );
+    };
+    let Some(cwd) = start
+        .cwd
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| preset.as_ref().and_then(|item| item.cwd.clone()))
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "作業ディレクトリを指定してください",
+        );
+    };
+    let args = start
+        .args
+        .or_else(|| preset.as_ref().map(|item| item.args.clone()))
+        .unwrap_or_default();
     let _guard = console.input.lock().await;
     match console
         .herdr
         .start(
             &start.placement,
-            &start.cwd,
-            &start.kind,
+            &cwd,
+            &kind,
+            &args,
             start.name.as_deref().filter(|name| !name.trim().is_empty()),
         )
         .await
@@ -737,6 +856,386 @@ async fn upload(console: &Console, request: Request<Incoming>) -> HttpResponse {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteTarget {
+    target: String,
+}
+
+fn store_error(error: &StoreError) -> HttpResponse {
+    match error {
+        StoreError::Invalid(msg) => error_response(StatusCode::BAD_REQUEST, "invalid_body", msg),
+        StoreError::NotFound(msg) => error_response(StatusCode::NOT_FOUND, "not_found", msg),
+        StoreError::Conflict(msg) => error_response(StatusCode::CONFLICT, "conflict", msg),
+        StoreError::Io(msg) => {
+            tracing::warn!(%msg, "persistent store I/O error");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_unavailable",
+                "設定データを保存できませんでした",
+            )
+        }
+    }
+}
+
+fn decode_path_segment(raw: &str) -> Result<String, (StatusCode, &'static str, &'static str)> {
+    if raw.is_empty() || raw.contains('/') {
+        return Err((StatusCode::NOT_FOUND, "not_found", "この API はありません"));
+    }
+    let decoded = decode(raw).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "識別子を確認してください",
+        )
+    })?;
+    if decoded.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "識別子を確認してください",
+        ));
+    }
+    Ok(decoded)
+}
+
+fn parse_simple_query(query: &str, allowed: &[&str]) -> Result<BTreeMap<String, String>> {
+    anyhow::ensure!(query.len() <= 16 * 1024, "query too long");
+    let mut fields = BTreeMap::new();
+    for field in query.split('&').filter(|field| !field.is_empty()) {
+        let (key, value) = field.split_once('=').context("query field has no value")?;
+        let key = decode(key)?;
+        anyhow::ensure!(allowed.contains(&key.as_str()), "unknown query field");
+        let value = decode(value)?;
+        anyhow::ensure!(
+            !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control),
+            "invalid query value"
+        );
+        anyhow::ensure!(fields.insert(key, value).is_none(), "duplicate query field");
+    }
+    Ok(fields)
+}
+
+async fn snippets_create(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let input = match json_body::<SnippetInput>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match console.store.create_snippet(input) {
+        Ok(snippet) => json_response(StatusCode::CREATED, &json!({"snippet": snippet})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn snippets_update(
+    console: &Console,
+    raw_id: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    let path_id = match raw_id {
+        Some(raw) => match decode_path_segment(raw) {
+            Ok(id) => Some(id),
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        },
+        None => None,
+    };
+    let input = match json_body::<SnippetInput>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let id = match (path_id, input.id.as_deref().map(str::trim)) {
+        (Some(path_id), Some(body_id)) if !body_id.is_empty() && body_id != path_id => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "URL と本文の ID が一致しません",
+            );
+        }
+        (Some(path_id), _) => path_id,
+        (None, Some(body_id)) if !body_id.is_empty() => body_id.to_owned(),
+        (None, _) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "更新するスニペットの ID を指定してください",
+            );
+        }
+    };
+    match console.store.update_snippet(&id, input) {
+        Ok(snippet) => json_response(StatusCode::OK, &json!({"snippet": snippet})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn snippets_delete(
+    console: &Console,
+    raw_id: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    if !same_origin(request.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "同じサイトから送信してください",
+        );
+    }
+    let id = if let Some(raw) = raw_id {
+        match decode_path_segment(raw) {
+            Ok(id) => id,
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        }
+    } else if let Some(query) = request.uri().query().filter(|q| !q.is_empty()) {
+        match parse_simple_query(query, &["id"])
+            .ok()
+            .and_then(|mut q| q.remove("id"))
+        {
+            Some(id) => id,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_query",
+                    "削除するスニペットの ID を指定してください",
+                );
+            }
+        }
+    } else {
+        match json_body::<DeleteId>(request).await {
+            Ok(body) => body.id,
+            Err(response) => return response,
+        }
+    };
+    match console.store.delete_snippet(&id) {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status": "deleted", "id": id})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn presets_create(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let input = match json_body::<PresetInput>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match console.store.create_preset(input) {
+        Ok(preset) => json_response(StatusCode::CREATED, &json!({"preset": preset})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn presets_update(
+    console: &Console,
+    raw_id: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    let path_id = match raw_id {
+        Some(raw) => match decode_path_segment(raw) {
+            Ok(id) => Some(id),
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        },
+        None => None,
+    };
+    let input = match json_body::<PresetInput>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let id = match (path_id, input.id.as_deref().map(str::trim)) {
+        (Some(path_id), Some(body_id)) if !body_id.is_empty() && body_id != path_id => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "URL と本文の ID が一致しません",
+            );
+        }
+        (Some(path_id), _) => path_id,
+        (None, Some(body_id)) if !body_id.is_empty() => body_id.to_owned(),
+        (None, _) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "更新するプリセットの ID を指定してください",
+            );
+        }
+    };
+    match console.store.update_preset(&id, input) {
+        Ok(preset) => json_response(StatusCode::OK, &json!({"preset": preset})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn presets_delete(
+    console: &Console,
+    raw_id: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    if !same_origin(request.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "同じサイトから送信してください",
+        );
+    }
+    let id = if let Some(raw) = raw_id {
+        match decode_path_segment(raw) {
+            Ok(id) => id,
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        }
+    } else if let Some(query) = request.uri().query().filter(|q| !q.is_empty()) {
+        match parse_simple_query(query, &["id"])
+            .ok()
+            .and_then(|mut q| q.remove("id"))
+        {
+            Some(id) => id,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_query",
+                    "削除するプリセットの ID を指定してください",
+                );
+            }
+        }
+    } else {
+        match json_body::<DeleteId>(request).await {
+            Ok(body) => body.id,
+            Err(response) => return response,
+        }
+    };
+    match console.store.delete_preset(&id) {
+        Ok(()) => json_response(StatusCode::OK, &json!({"status": "deleted", "id": id})),
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn bindings_put(
+    console: &Console,
+    raw_target: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    let path_target = match raw_target {
+        Some(raw) => match decode_path_segment(raw) {
+            Ok(target) => Some(target),
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        },
+        None => None,
+    };
+    let input = match json_body::<BindingInput>(request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let target = match (path_target, input.target.as_deref().map(str::trim)) {
+        (Some(path_target), Some(body_target))
+            if !body_target.is_empty() && body_target != path_target =>
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "URL と本文の対象が一致しません",
+            );
+        }
+        (Some(path_target), _) => path_target,
+        (None, Some(body_target)) if !body_target.is_empty() => body_target.to_owned(),
+        (None, _) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "対象の pane ID または名前を指定してください",
+            );
+        }
+    };
+    match console.store.put_binding(&target, input.project, input.tag) {
+        Ok(binding) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"binding": binding}))
+        }
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn bindings_delete(
+    console: &Console,
+    raw_target: Option<&str>,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    if !same_origin(request.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "同じサイトから送信してください",
+        );
+    }
+    let target = if let Some(raw) = raw_target {
+        match decode_path_segment(raw) {
+            Ok(target) => target,
+            Err((status, code, msg)) => return error_response(status, code, msg),
+        }
+    } else if let Some(query) = request.uri().query().filter(|q| !q.is_empty()) {
+        match parse_simple_query(query, &["target"])
+            .ok()
+            .and_then(|mut q| q.remove("target"))
+        {
+            Some(target) => target,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_query",
+                    "削除する対象を指定してください",
+                );
+            }
+        }
+    } else {
+        match json_body::<DeleteTarget>(request).await {
+            Ok(body) => body.target,
+            Err(response) => return response,
+        }
+    };
+    match console.store.delete_binding(&target) {
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(
+                StatusCode::OK,
+                &json!({"status": "deleted", "target": target}),
+            )
+        }
+        Err(error) => store_error(&error),
+    }
+}
+
+async fn tasks_summary(console: &Console, query: Option<&str>) -> HttpResponse {
+    let Ok(query) =
+        parse_simple_query(query.unwrap_or_default(), &["project", "tag", "ready_only"])
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "タスク取得の指定を確認してください",
+        );
+    };
+    let ready_only = match query.get("ready_only").map(String::as_str) {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "ready_only は true または false を指定してください",
+            );
+        }
+    };
+    let summary = console
+        .tasks
+        .summary(
+            query.get("project").map(String::as_str),
+            query.get("tag").map(String::as_str),
+            ready_only,
+        )
+        .await;
+    json_response(StatusCode::OK, &summary)
+}
+
 fn adapter_error(error: &anyhow::Error) -> HttpResponse {
     let detail = error.to_string();
     let (code, message) = error
@@ -958,7 +1457,15 @@ async fn agent_detail(console: &Console, raw_id: &str) -> HttpResponse {
     if let Err(error) = crate::herdr::validate_pane(&pane_id) {
         return adapter_error(&error);
     }
-    let overview = match events::fetch_enriched_overview(&console.herdr, &console.home).await {
+    let overview = match events::fetch_enriched_overview(
+        &console.herdr,
+        &console.home,
+        &console.store,
+        &console.tasks,
+        true,
+    )
+    .await
+    {
         Ok(overview) => overview,
         Err(error) => return adapter_error(&error),
     };
@@ -1056,6 +1563,8 @@ async fn sse_events(console: &Console) -> HttpResponse {
     let (tx, stream_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
     let herdr = Arc::clone(&console.herdr);
     let home = console.home.clone();
+    let store = Arc::clone(&console.store);
+    let tasks = Arc::clone(&console.tasks);
     tokio::spawn(async move {
         if tx
             .send(events::snapshot_event(&initial).format_sse())
@@ -1078,7 +1587,14 @@ async fn sse_events(console: &Console) -> HttpResponse {
                             }
                         }
                         Err(RecvError::Lagged(_)) => {
-                            if let Ok(overview) = events::fetch_enriched_overview(&herdr, &home).await
+                            if let Ok(overview) = events::fetch_enriched_overview(
+                                &herdr,
+                                &home,
+                                &store,
+                                &tasks,
+                                false,
+                            )
+                            .await
                                 && tx.send(events::snapshot_event(&overview).format_sse()).await.is_err()
                             {
                                 break;

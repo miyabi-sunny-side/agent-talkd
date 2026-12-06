@@ -655,6 +655,7 @@ mod tests {
             }),
             subagents: Vec::new(),
             preview: None,
+            tasks: None,
         }
     }
 

@@ -80,24 +80,36 @@ fn raw(
 }
 
 fn start(fixture: &support::HerdrFixture, home: &std::path::Path) -> (Process, u16) {
+    start_with_env(fixture, home, &[])
+}
+
+fn start_with_env(
+    fixture: &support::HerdrFixture,
+    home: &std::path::Path,
+    extra_env: &[(&str, &str)],
+) -> (Process, u16) {
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("reserve a free local port")
         .port();
-    let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_agent-talk"))
-            .arg("daemon")
-            .env("HOME", home)
-            .env("HERDR_SOCKET_PATH", fixture.socket())
-            .env("HERDR_SESSION", "ignored-when-a-socket-is-given")
-            .env_remove("AGENT_TALK_HERDR_SOCKET")
-            .env("PORT", port.to_string())
-            .env("AGENT_TALK_HTTP_ADDR", "invalid-legacy-address")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn agent-talk daemon"),
-    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-talk"));
+    command
+        .arg("daemon")
+        .env("HOME", home)
+        .env("HERDR_SOCKET_PATH", fixture.socket())
+        .env("HERDR_SESSION", "ignored-when-a-socket-is-given")
+        .env_remove("AGENT_TALK_HERDR_SOCKET")
+        .env_remove("TASK_SERVER_URL")
+        .env_remove("DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("PORT", port.to_string())
+        .env("AGENT_TALK_HTTP_ADDR", "invalid-legacy-address")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let process = Process(command.spawn().expect("spawn agent-talk daemon"));
     for attempt in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break;
@@ -2016,4 +2028,551 @@ async fn assert_children_reaped_and_commands_recorded(state_dir: &std::path::Pat
         "control slot was freed on disconnect"
     );
     drop(ws_c);
+}
+
+fn assert_seeded_defaults(port: u16) {
+    let (status, snippets) = request(port, "GET", "/api/snippets", None, "");
+    assert_eq!(status, 200, "GET /api/snippets succeeds: {snippets}");
+    let seeded_snippets = snippets["snippets"].as_array().expect("snippets array");
+    assert!(
+        seeded_snippets.len() >= 4,
+        "seeded practical snippets: {snippets}"
+    );
+    assert!(
+        seeded_snippets.iter().any(|s| s["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("タスクを全部片付けて")),
+        "includes default task-work snippet"
+    );
+
+    let (status, presets) = request(port, "GET", "/api/presets", None, "");
+    assert_eq!(status, 200, "GET /api/presets succeeds: {presets}");
+    let seeded_presets = presets["presets"].as_array().expect("presets array");
+    assert!(
+        seeded_presets.len() >= 3,
+        "seeded practical presets: {presets}"
+    );
+    for preset in seeded_presets {
+        for arg in preset["args"].as_array().expect("args array") {
+            let text = arg.as_str().unwrap_or_default();
+            assert!(
+                !text.contains("effort:medium") && !text.contains("--effort"),
+                "no preset hardcodes effort:medium: {preset}"
+            );
+        }
+    }
+}
+
+fn exercise_snippet_crud(port: u16) {
+    let (status, _) = request(
+        port,
+        "POST",
+        "/api/snippets",
+        Some(&json!({"title":"Evil","body":"nope"})),
+        "Origin: https://evil.example\r\n",
+    );
+    assert_eq!(status, 403, "cross-origin snippet write rejected");
+
+    let (status, created) = request(
+        port,
+        "POST",
+        "/api/snippets",
+        Some(&json!({
+            "id": "deploy-check",
+            "title": "デプロイ確認",
+            "body": "{{repo}} の {{branch}} を確認して",
+            "category": "運用",
+            "order": 1
+        })),
+        "",
+    );
+    assert_eq!(status, 201, "POST /api/snippets creates: {created}");
+    assert_eq!(
+        created["snippet"]["variables"],
+        json!(["repo", "branch"]),
+        "extracts placeholder slots"
+    );
+
+    let (status, updated) = request(
+        port,
+        "PUT",
+        "/api/snippets/deploy-check",
+        Some(&json!({
+            "title": "リリース確認",
+            "body": "{{task}} を実行して",
+            "category": "運用",
+            "order": 2
+        })),
+        "",
+    );
+    assert_eq!(status, 200, "PUT /api/snippets/:id updates: {updated}");
+    assert_eq!(
+        updated["snippet"]["variables"],
+        json!(["task"]),
+        "recomputes placeholder slots on update"
+    );
+
+    let (status, created_tmp) = request(
+        port,
+        "POST",
+        "/api/snippets",
+        Some(&json!({"id":"temp-snip","title":"一時","body":"消す"})),
+        "",
+    );
+    assert_eq!(status, 201, "create temp snippet: {created_tmp}");
+    let (status, deleted) = request(port, "DELETE", "/api/snippets/temp-snip", None, "");
+    assert_eq!(status, 200, "DELETE /api/snippets/:id deletes: {deleted}");
+    assert_eq!(deleted["status"], "deleted", "delete receipt");
+}
+
+fn exercise_preset_crud_and_launch(port: u16, fixture: &support::HerdrFixture) {
+    let (status, created_preset) = request(
+        port,
+        "POST",
+        "/api/presets",
+        Some(&json!({
+            "id": "claude-auto",
+            "name": "Claude 自動",
+            "kind": "claude",
+            "args": ["--dangerously-skip-permissions"],
+            "cwd": "/tmp",
+            "label": "auto",
+            "order": 1
+        })),
+        "",
+    );
+    assert_eq!(status, 201, "POST /api/presets creates: {created_preset}");
+
+    let (status, launch) = request(
+        port,
+        "POST",
+        "/api/panes",
+        Some(&json!({
+            "placement": {"kind": "workspace"},
+            "preset_id": "claude-auto"
+        })),
+        "",
+    );
+    assert_eq!(
+        status, 200,
+        "POST /api/panes with preset_id succeeds: {launch}"
+    );
+    assert_eq!(launch["started"], true, "agent started from preset");
+    let start_call = fixture
+        .calls()
+        .into_iter()
+        .find(|call| call[0] == "agent.start")
+        .expect("Herdr received agent.start");
+    assert_eq!(start_call[1]["kind"], "claude", "preset kind forwarded");
+    assert_eq!(
+        start_call[1]["args"],
+        json!(["--dangerously-skip-permissions"]),
+        "preset args forwarded to Herdr agent.start"
+    );
+
+    let (status, _) = request(
+        port,
+        "POST",
+        "/api/panes",
+        Some(&json!({"placement": {"kind": "workspace"}, "preset_id": "missing"})),
+        "",
+    );
+    assert_eq!(status, 404, "unknown preset_id returns 404");
+}
+
+#[test]
+fn snippets_presets_and_bindings_crud_persist_across_restart_and_launch_from_preset() {
+    let home = tempfile::tempdir().expect("create isolated HOME");
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "terminal-1",
+        "workspace_id": "w1",
+        "tab_id": "w1:t1",
+        "name": "agent-talkd",
+        "agent": "agy",
+        "agent_status": "idle"
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    let (process, port) = start(&fixture, home.path());
+
+    assert_seeded_defaults(port);
+    exercise_snippet_crud(port);
+    exercise_preset_crud_and_launch(port, &fixture);
+
+    // Binding CRUD + unlinked task-server behavior (never 500).
+    let (status, bound) = request(
+        port,
+        "PUT",
+        "/api/bindings/w1%3Ap2",
+        Some(&json!({"project": "sunny-side/agent-talkd", "tag": "agent-talk"})),
+        "",
+    );
+    assert_eq!(status, 200, "PUT /api/bindings/:target succeeds: {bound}");
+    assert_eq!(bound["binding"]["target"], "w1:p2", "decoded target saved");
+
+    let (status, summary) = request(port, "GET", "/api/tasks/summary", None, "");
+    assert_eq!(
+        status, 200,
+        "GET /api/tasks/summary succeeds when unset: {summary}"
+    );
+    assert_eq!(summary["configured"], false, "unconfigured when env unset");
+    assert_eq!(summary["available"], false, "unavailable when env unset");
+
+    let (status, agents) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "GET /api/agents succeeds: {agents}");
+    let bound_agent = agents["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|agent| agent["pane_id"] == "w1:p2")
+        .expect("w1:p2 present");
+    assert_eq!(bound_agent["tasks"]["linked"], false, "binding unlinked");
+    assert!(
+        bound_agent["tasks"].get("ready_count").is_none(),
+        "ready_count omitted when unlinked"
+    );
+
+    // Restart daemon with same HOME and confirm persistence across restarts.
+    drop(process);
+    let (_restarted, port2) = start(&fixture, home.path());
+    let (_, persisted_snippets) = request(port2, "GET", "/api/snippets", None, "");
+    assert!(
+        persisted_snippets["snippets"]
+            .as_array()
+            .expect("snippets array")
+            .iter()
+            .any(|s| s["id"] == "deploy-check" && s["title"] == "リリース確認"),
+        "updated snippet persisted across restart: {persisted_snippets}"
+    );
+    let (_, persisted_presets) = request(port2, "GET", "/api/presets", None, "");
+    assert!(
+        persisted_presets["presets"]
+            .as_array()
+            .expect("presets array")
+            .iter()
+            .any(|p| p["id"] == "claude-auto"),
+        "created preset persisted across restart: {persisted_presets}"
+    );
+    let (_, persisted_bindings) = request(port2, "GET", "/api/bindings", None, "");
+    assert_eq!(
+        persisted_bindings["bindings"].as_array().map(Vec::len),
+        Some(1),
+        "binding persisted across restart: {persisted_bindings}"
+    );
+
+    let (status, _) = request(port2, "DELETE", "/api/bindings/w1%3Ap2", None, "");
+    assert_eq!(status, 200, "DELETE /api/bindings/:target succeeds");
+    let (_, agents_after) = request(port2, "GET", "/api/agents", None, "");
+    let unbound_agent = agents_after["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|agent| agent["pane_id"] == "w1:p2")
+        .expect("w1:p2 present");
+    assert!(
+        unbound_agent.get("tasks").is_none(),
+        "tasks omitted once binding is deleted"
+    );
+}
+
+fn mock_task_list_page() -> Value {
+    json!({
+        "tasks": [
+            {
+                "id": "t-ready-1",
+                "status": "ready",
+                "title": "Build snippets API",
+                "project": "sunny-side/agent-talkd",
+                "priority": 20,
+                "tags": ["agent-talk", "backend"],
+                "updated_at": "2026-12-06T06:00:00Z"
+            },
+            {
+                "id": "t-blocked-dep",
+                "status": "ready",
+                "title": "Build cockpit UI",
+                "project": "sunny-side/agent-talkd",
+                "priority": 15,
+                "depends_on": ["t-ready-1"],
+                "unresolved_depends_on": ["t-ready-1"],
+                "tags": ["agent-talk", "ui"],
+                "updated_at": "2026-12-06T06:01:00Z"
+            },
+            {
+                "id": "t-wip-1",
+                "status": "wip",
+                "title": "In flight work",
+                "project": "sunny-side/agent-talkd",
+                "priority": 10,
+                "tags": ["agent-talk"],
+                "updated_at": "2026-12-06T06:02:00Z"
+            },
+            {
+                "id": "t-infra-1",
+                "status": "ready",
+                "title": "Update nginx",
+                "project": "sunny-side/home-server",
+                "priority": 5,
+                "tags": ["infra"],
+                "updated_at": "2026-12-06T06:03:00Z"
+            }
+        ],
+        "counts": {
+            "ideas": 1,
+            "draft": 0,
+            "ready": 3,
+            "wip": 1,
+            "blocked": 0,
+            "done": 12
+        },
+        "total": 4,
+        "next_offset": null
+    })
+}
+
+fn handle_mock_mcp_connection(mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    while let Ok(read) = stream.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_length
+        {
+            break;
+        }
+    }
+    let Some(end) = header_end else {
+        return;
+    };
+    let body: Value = serde_json::from_slice(&buf[end..end + content_length]).unwrap_or_default();
+    let (status_line, extra_headers, resp_body) = match body["method"].as_str().unwrap_or_default()
+    {
+        "initialize" => (
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/event-stream\r\nMcp-Session-Id: mock-sess-1\r\n",
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "task-server", "version": "0.1.0"}
+                    }
+                })
+            ),
+        ),
+        "notifications/initialized" => (
+            "HTTP/1.1 202 Accepted",
+            "Content-Type: application/json\r\n",
+            String::new(),
+        ),
+        "tools/call" => (
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/event-stream\r\n",
+            format!(
+                "id: 0\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "isError": false,
+                        "structuredContent": mock_task_list_page()
+                    }
+                })
+            ),
+        ),
+        _ => (
+            "HTTP/1.1 400 Bad Request",
+            "Content-Type: application/json\r\n",
+            "{}".into(),
+        ),
+    };
+    let _ = write!(
+        stream,
+        "{status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+}
+
+fn spawn_mock_task_server() -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let running_server = Arc::clone(&running);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock task-server");
+    let mock_port = listener.local_addr().expect("mock task-server addr").port();
+    listener
+        .set_nonblocking(true)
+        .expect("set mock task-server nonblocking");
+    let handle = thread::spawn(move || {
+        while running_server.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => handle_mock_mcp_connection(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (mock_port, running, handle)
+}
+
+#[test]
+fn task_server_mcp_integration_enriches_summary_and_agents_and_handles_outage() {
+    use std::sync::atomic::Ordering;
+
+    let (mock_port, running, server_thread) = spawn_mock_task_server();
+    let home = tempfile::tempdir().expect("create isolated HOME");
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "terminal-1",
+        "workspace_id": "w1",
+        "tab_id": "w1:t1",
+        "name": "agent-talkd",
+        "agent": "agy",
+        "agent_status": "idle"
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    fixture.update(|state| {
+        state["extra_rows"] = json!([{
+            "pane_id": "w1:p3",
+            "terminal_id": "terminal-2",
+            "workspace_id": "w1",
+            "tab_id": "w1:t1",
+            "name": "infra-ops",
+            "agent": "codex",
+            "agent_status": "idle"
+        }]);
+    });
+
+    let task_url = format!("http://127.0.0.1:{mock_port}/mcp");
+    let (_process, port) = start_with_env(&fixture, home.path(), &[("TASK_SERVER_URL", &task_url)]);
+
+    let (status, summary) = request(port, "GET", "/api/tasks/summary", None, "");
+    assert_eq!(status, 200, "GET /api/tasks/summary succeeds: {summary}");
+    assert_eq!(summary["configured"], true, "configured=true");
+    assert_eq!(summary["available"], true, "available=true");
+    assert_eq!(summary["counts"]["ready"], 3, "overall ready count");
+    assert_eq!(
+        summary["projects"][0]["name"], "sunny-side/agent-talkd",
+        "top project sorted first"
+    );
+    assert_eq!(
+        summary["projects"][0]["ready"], 1,
+        "only runnable ready counted in ready"
+    );
+
+    let (status, filtered) = request(
+        port,
+        "GET",
+        "/api/tasks/summary?project=sunny-side%2Fagent-talkd&ready_only=true",
+        None,
+        "",
+    );
+    assert_eq!(status, 200, "filtered summary succeeds: {filtered}");
+    assert_eq!(
+        filtered["tasks"].as_array().map(Vec::len),
+        Some(1),
+        "only runnable task matches"
+    );
+    assert_eq!(filtered["tasks"][0]["id"], "t-ready-1", "expected task id");
+
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            "/api/bindings",
+            Some(&json!({"target": "w1:p2", "project": "sunny-side/agent-talkd"})),
+            "",
+        )
+        .0,
+        200,
+        "bind w1:p2 by pane_id"
+    );
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            "/api/bindings",
+            Some(&json!({"target": "infra-ops", "tag": "infra"})),
+            "",
+        )
+        .0,
+        200,
+        "bind infra-ops by pane name"
+    );
+
+    let (status, agents) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "GET /api/agents succeeds: {agents}");
+    let list = agents["agents"].as_array().expect("agents array");
+    let p2 = list
+        .iter()
+        .find(|a| a["pane_id"] == "w1:p2")
+        .expect("w1:p2");
+    assert_eq!(p2["tasks"]["linked"], true, "p2 linked");
+    assert_eq!(p2["tasks"]["ready_count"], 1, "p2 runnable ready count");
+    assert_eq!(p2["tasks"]["active_count"], 3, "p2 active count");
+    let p3 = list
+        .iter()
+        .find(|a| a["pane_id"] == "w1:p3")
+        .expect("w1:p3");
+    assert_eq!(p3["tasks"]["linked"], true, "p3 linked by pane name");
+    assert_eq!(p3["tasks"]["ready_count"], 1, "p3 runnable ready count");
+
+    // Simulate task-server outage: daemon stays 200 OK with available=false / linked=false.
+    running.store(false, Ordering::SeqCst);
+    server_thread.join().expect("mock task-server stopped");
+    assert_task_server_outage_fallback(port);
+}
+
+fn assert_task_server_outage_fallback(port: u16) {
+    let (status, down_summary) = request(port, "GET", "/api/tasks/summary", None, "");
+    assert_eq!(status, 200, "summary stays 200 on outage: {down_summary}");
+    assert_eq!(down_summary["configured"], true, "still configured");
+    assert_eq!(down_summary["available"], false, "unavailable on outage");
+    assert_eq!(down_summary["tasks"], json!([]), "empty tasks on outage");
+
+    let (status, down_agents) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "agents stays 200 on outage: {down_agents}");
+    let p2_down = down_agents["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["pane_id"] == "w1:p2")
+        .expect("w1:p2");
+    assert_eq!(p2_down["tasks"]["linked"], false, "linked=false on outage");
+    assert!(
+        p2_down["tasks"].get("ready_count").is_none(),
+        "ready_count omitted on outage"
+    );
 }
