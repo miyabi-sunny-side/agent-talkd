@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// DOMPurify drops block elements when sanitizing under happy-dom.
 import { expect, it } from "vitest";
 import { renderMarkdown } from "./markdown";
 
