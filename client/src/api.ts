@@ -1,3 +1,43 @@
+/** Summary of a child subagent aggregated from a parent `agy` transcript. */
+export interface SubagentSummary {
+  conversation_id: string;
+  role: string;
+  prompt: string;
+  /** `"running"`, `"done"`, or `"error"`. */
+  status: string;
+  started_at?: string | null;
+  updated_at?: string | null;
+  elapsed_secs?: number | null;
+  latest_step?: number | null;
+  latest_tool?: string | null;
+  summary?: string | null;
+}
+
+export interface TaskBrief {
+  id: string;
+  title: string;
+  priority: number;
+  project?: string | null;
+  tags?: string[];
+}
+
+export interface AgentTaskInfo {
+  target: string;
+  project?: string | null;
+  tag?: string | null;
+  linked: boolean;
+  ready_count?: number | null;
+  active_count?: number | null;
+  ready_tasks?: TaskBrief[];
+}
+
+export interface AgentSession {
+  source: string;
+  agent: string;
+  kind: string;
+  value: string;
+}
+
 /** A Herdr pane; `harness` is empty when no agent runs in it. */
 export interface Agent {
   pane_id: string;
@@ -9,27 +49,127 @@ export interface Agent {
   tab_id: string;
   cwd: string;
   harness: string;
+  /** Synthesized status: blocked | subagent_running | working | done | idle | unknown */
   status: string;
+  /** Raw status reported by Herdr before subagent synthesis. */
+  herdr_status?: string;
   /** Opaque identity of the agent occupying the terminal. */
   session_id: string;
   /** Where replies are read: the CLI's native transcript or Herdr's terminal output. */
   conversation: "native" | "terminal";
+  agent_session?: AgentSession | null;
+  subagents?: SubagentSummary[];
+  preview?: string | null;
+  tasks?: AgentTaskInfo | null;
 }
+
+export interface ToolCallSummary {
+  name: string;
+  summary: string;
+}
+
 export interface Message {
   id: string;
   role: "user" | "assistant";
   text: string;
   timestamp?: string | null;
+  tool_calls?: ToolCallSummary[];
 }
+
 export interface Conversation {
   pane_id: string;
   session_id: string;
   messages: Message[];
   truncated: boolean;
+  pending_tail?: boolean;
   older_cursor: string | null;
   next_cursor: string;
   has_more: boolean;
 }
+
+export interface Snippet {
+  id: string;
+  title: string;
+  body: string;
+  category: string;
+  order: number;
+  variables: string[];
+}
+
+export interface SnippetInput {
+  id?: string;
+  title: string;
+  body: string;
+  category?: string;
+  order?: number;
+}
+
+export interface LaunchPreset {
+  id: string;
+  name: string;
+  kind: string;
+  args: string[];
+  cwd?: string | null;
+  label?: string | null;
+  order: number;
+}
+
+export interface PresetInput {
+  id?: string;
+  name: string;
+  kind: string;
+  args?: string[];
+  cwd?: string | null;
+  label?: string | null;
+  order?: number;
+}
+
+export interface Binding {
+  target: string;
+  project?: string | null;
+  tag?: string | null;
+}
+
+export interface StatusCounts {
+  ideas: number;
+  draft: number;
+  ready: number;
+  wip: number;
+  blocked: number;
+  done: number;
+}
+
+export interface LabelCount {
+  name: string;
+  ready: number;
+  ready_total: number;
+  wip: number;
+  blocked: number;
+  draft: number;
+  active: number;
+}
+
+export interface TaskSummaryItem {
+  id: string;
+  status: string;
+  title: string;
+  project?: string | null;
+  priority: number;
+  tags: string[];
+  runnable: boolean;
+  unresolved_depends_on: string[];
+  updated_at: string;
+}
+
+export interface TaskSummaryResponse {
+  configured: boolean;
+  available: boolean;
+  counts: StatusCounts;
+  projects: LabelCount[];
+  tags: LabelCount[];
+  tasks: TaskSummaryItem[];
+}
+
 export class ApiError extends Error {
   constructor(
     readonly code: string,
@@ -38,15 +178,19 @@ export class ApiError extends Error {
     super(message);
   }
 }
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
 function nullable(value: unknown): boolean {
   return value === null || typeof value === "string";
 }
+
 function invalid(): never {
   throw new ApiError("invalid_response", "応答形式が不正です");
 }
+
 async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   let response: Response;
   try {
@@ -74,16 +218,19 @@ async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   }
   return body;
 }
+
 export interface Heading {
   id: string;
   workspace_id: string;
   label: string;
 }
+
 export interface Overview {
   agents: Agent[];
   workspaces: Heading[];
   tabs: Heading[];
 }
+
 function headings(value: unknown): value is Heading[] {
   return (
     Array.isArray(value) &&
@@ -94,6 +241,26 @@ function headings(value: unknown): value is Heading[] {
     )
   );
 }
+
+export function isValidAgent(a: unknown): a is Agent {
+  return (
+    record(a) &&
+    [
+      "pane_id",
+      "terminal_id",
+      "name",
+      "workspace",
+      "workspace_id",
+      "tab_id",
+      "cwd",
+      "harness",
+      "status",
+      "session_id",
+    ].every((k) => typeof a[k] === "string") &&
+    (a.conversation === "native" || a.conversation === "terminal")
+  );
+}
+
 /** Every Herdr pane, with the workspaces and tabs that head them. */
 export async function fetchOverview(): Promise<Overview> {
   const body = await request("/api/agents");
@@ -102,27 +269,12 @@ export async function fetchOverview(): Promise<Overview> {
     !Array.isArray(body.agents) ||
     !headings(body.workspaces) ||
     !headings(body.tabs) ||
-    !body.agents.every(
-      (a) =>
-        record(a) &&
-        [
-          "pane_id",
-          "terminal_id",
-          "name",
-          "workspace",
-          "workspace_id",
-          "tab_id",
-          "cwd",
-          "harness",
-          "status",
-          "session_id",
-        ].every((k) => typeof a[k] === "string") &&
-        (a.conversation === "native" || a.conversation === "terminal"),
-    )
+    !body.agents.every(isValidAgent)
   )
     invalid();
   return body as unknown as Overview;
 }
+
 export async function fetchKinds(): Promise<string[]> {
   const body = await request("/api/kinds");
   if (
@@ -133,6 +285,7 @@ export async function fetchKinds(): Promise<string[]> {
     invalid();
   return body.kinds as string[];
 }
+
 export async function fetchConversation(
   pane: string,
   session: string,
@@ -162,6 +315,7 @@ export async function fetchConversation(
     invalid();
   return body as unknown as Conversation;
 }
+
 async function write(
   path: string,
   body: object,
@@ -175,26 +329,57 @@ async function write(
   if (!record(result) || result.status !== status) invalid();
   return result;
 }
+
 export type Placement =
   | { kind: "workspace" }
   | { kind: "tab"; workspace_id: string }
   | { kind: "split"; pane_id: string; direction: "right" | "down" };
+
 export interface Launch {
   pane_id: string;
   started: boolean;
   message?: string;
 }
-/** Make a pane with Herdr and start an agent of `kind` in it. */
+
+export interface StartAgentOptions {
+  placement: Placement;
+  cwd?: string | null;
+  kind?: string | null;
+  preset_id?: string | null;
+  args?: string[];
+  name?: string | null;
+}
+
+/** Make a pane with Herdr and start an agent (directly or from a preset). */
 export async function startAgent(
-  placement: Placement,
-  cwd: string,
-  kind: string,
-  name: string | null,
+  placementOrOptions: Placement | StartAgentOptions,
+  cwd?: string,
+  kind?: string,
+  name?: string | null,
 ): Promise<Launch> {
+  let payload: Record<string, unknown>;
+  if ("placement" in placementOrOptions) {
+    payload = { placement: placementOrOptions.placement };
+    if (placementOrOptions.preset_id)
+      payload.preset_id = placementOrOptions.preset_id;
+    if (placementOrOptions.cwd) payload.cwd = placementOrOptions.cwd;
+    if (placementOrOptions.kind) payload.kind = placementOrOptions.kind;
+    if (placementOrOptions.args !== undefined)
+      payload.args = placementOrOptions.args;
+    if (placementOrOptions.name !== undefined)
+      payload.name = placementOrOptions.name;
+  } else {
+    payload = {
+      placement: placementOrOptions,
+      cwd,
+      kind,
+      name: name ?? null,
+    };
+  }
   const body = await request("/api/panes", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ placement, cwd, kind, name }),
+    body: JSON.stringify(payload),
   });
   if (
     !record(body) ||
@@ -205,12 +390,14 @@ export async function startAgent(
     invalid();
   return body as unknown as Launch;
 }
+
 export async function closePane(
   pane_id: string,
   session_id: string,
 ): Promise<void> {
   await write("/api/panes/close", { pane_id, session_id }, "closed");
 }
+
 /** Close a workspace that still holds exactly these terminals. */
 export async function closeWorkspace(
   workspace_id: string,
@@ -218,14 +405,17 @@ export async function closeWorkspace(
 ): Promise<void> {
   await write("/api/workspaces/close", { workspace_id, terminals }, "closed");
 }
+
 export type Rename =
   | { kind: "agent"; pane_id: string; session_id: string; name: string }
   | { kind: "pane"; pane_id: string; session_id: string; label: string }
   | { kind: "tab"; tab_id: string; label: string }
   | { kind: "workspace"; workspace_id: string; label: string };
+
 export async function rename(target: Rename): Promise<void> {
   await write("/api/rename", target, "renamed");
 }
+
 /** Send a letter. Herdr prompts the agent, or it is typed with Enter when the agent is blocked. */
 export async function sendMessage(
   pane_id: string,
@@ -240,6 +430,7 @@ export async function sendMessage(
   if (result.via !== "prompt" && result.via !== "input") invalid();
   return result.via;
 }
+
 /** Press named keys (`enter`, `down`, `ctrl+c` …) in the terminal. */
 export async function sendKeys(
   pane_id: string,
@@ -248,6 +439,7 @@ export async function sendKeys(
 ): Promise<void> {
   await write("/api/keys", { pane_id, session_id, keys });
 }
+
 /** Type text into the terminal, optionally followed by Enter. */
 export async function typeText(
   pane_id: string,
@@ -257,6 +449,7 @@ export async function typeText(
 ): Promise<void> {
   await write("/api/input", { pane_id, session_id, text, enter });
 }
+
 /** Store an image briefly on the server; returns the absolute path agents can read. */
 export async function uploadImage(
   pane: string,
@@ -279,22 +472,146 @@ export async function uploadImage(
     invalid();
   return result.path as string;
 }
+
+export async function fetchSnippets(): Promise<Snippet[]> {
+  const body = await request("/api/snippets");
+  if (!record(body) || !Array.isArray(body.snippets)) invalid();
+  return body.snippets as Snippet[];
+}
+
+export async function createSnippet(input: SnippetInput): Promise<Snippet> {
+  const body = await request("/api/snippets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!record(body) || !record(body.snippet)) invalid();
+  return body.snippet as unknown as Snippet;
+}
+
+export async function updateSnippet(
+  id: string,
+  input: SnippetInput,
+): Promise<Snippet> {
+  const body = await request(`/api/snippets/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!record(body) || !record(body.snippet)) invalid();
+  return body.snippet as unknown as Snippet;
+}
+
+export async function deleteSnippet(id: string): Promise<void> {
+  await request(`/api/snippets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchPresets(): Promise<LaunchPreset[]> {
+  const body = await request("/api/presets");
+  if (!record(body) || !Array.isArray(body.presets)) invalid();
+  return body.presets as LaunchPreset[];
+}
+
+export async function createPreset(input: PresetInput): Promise<LaunchPreset> {
+  const body = await request("/api/presets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!record(body) || !record(body.preset)) invalid();
+  return body.preset as unknown as LaunchPreset;
+}
+
+export async function updatePreset(
+  id: string,
+  input: PresetInput,
+): Promise<LaunchPreset> {
+  const body = await request(`/api/presets/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!record(body) || !record(body.preset)) invalid();
+  return body.preset as unknown as LaunchPreset;
+}
+
+export async function deletePreset(id: string): Promise<void> {
+  await request(`/api/presets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchBindings(): Promise<Binding[]> {
+  const body = await request("/api/bindings");
+  if (!record(body) || !Array.isArray(body.bindings)) invalid();
+  return body.bindings as Binding[];
+}
+
+export async function putBinding(
+  target: string,
+  project?: string | null,
+  tag?: string | null,
+): Promise<Binding> {
+  const body = await request(`/api/bindings/${encodeURIComponent(target)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project: project?.trim() || null,
+      tag: tag?.trim() || null,
+    }),
+  });
+  if (!record(body) || !record(body.binding)) invalid();
+  return body.binding as unknown as Binding;
+}
+
+export async function deleteBinding(target: string): Promise<void> {
+  await request(`/api/bindings/${encodeURIComponent(target)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchTasksSummary(
+  params: { project?: string; tag?: string; ready_only?: boolean } = {},
+): Promise<TaskSummaryResponse> {
+  const query = new URLSearchParams();
+  if (params.project) query.set("project", params.project);
+  if (params.tag) query.set("tag", params.tag);
+  if (params.ready_only) query.set("ready_only", "true");
+  const suffix = query.toString() ? `?${query}` : "";
+  const body = await request(`/api/tasks/summary${suffix}`);
+  if (
+    !record(body) ||
+    typeof body.configured !== "boolean" ||
+    typeof body.available !== "boolean" ||
+    !Array.isArray(body.projects) ||
+    !Array.isArray(body.tags) ||
+    !Array.isArray(body.tasks)
+  )
+    invalid();
+  return body as unknown as TaskSummaryResponse;
+}
+
 export function errorReason(error: unknown): string {
   return error instanceof Error ? error.message : "接続できません";
 }
+
 export function statusLabel(status: string): string {
   return (
     (
       {
-        idle: "待機中",
-        working: "作業中",
-        done: "応答終了",
         blocked: "承認待ち",
-        unknown: "状態不明",
+        subagent_running: "子稼働中",
+        working: "実行中",
+        done: "完了",
+        idle: "待機",
+        unknown: "端末",
       } as Record<string, string>
     )[status] ?? status
   );
 }
+
 export interface ScreenCapture {
   pane_id: string;
   terminal_id: string;
@@ -303,6 +620,7 @@ export interface ScreenCapture {
   captured_at: number;
   format: "text" | "ansi";
 }
+
 export async function fetchScreen(
   pane: string,
   terminal: string,
@@ -338,9 +656,11 @@ export interface TerminalRows {
   live: number;
   captured_at: number;
 }
+
 function row(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+
 /** Rendered terminal rows: the latest, from a row to the bottom, or the page before a row. */
 export async function fetchTerminal(
   pane: string,

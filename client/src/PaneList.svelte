@@ -1,0 +1,584 @@
+<script lang="ts">
+  import { statusLabel, type Agent, type Heading, type Overview } from "./api";
+  import {
+    filterAgents,
+    groupByWorkspace,
+    panePreviewLine,
+    runningSubagentCount,
+    statusCounts,
+    statusTone,
+    type StatusFilter,
+  } from "./cockpit";
+  import Icon from "./Icon.svelte";
+
+  let {
+    overview,
+    selectedPaneId = null,
+    filter = $bindable<StatusFilter>("all"),
+    groupMode = $bindable<"workspace" | "priority">("workspace"),
+    compact = false,
+    approvingPane = null,
+    onselect,
+    onapprove,
+    onmanageworkspace,
+  }: {
+    overview: Overview;
+    selectedPaneId?: string | null;
+    filter?: StatusFilter;
+    groupMode?: "workspace" | "priority";
+    compact?: boolean;
+    approvingPane?: string | null;
+    onselect: (agent: Agent) => void;
+    onapprove: (agent: Agent) => void;
+    onmanageworkspace?: (heading: Heading) => void;
+  } = $props();
+
+  let idleExpanded = $state(false);
+
+  const counts = $derived(statusCounts(overview.agents));
+  const filtered = $derived(filterAgents(overview.agents, filter));
+  const workspaceGroups = $derived(
+    groupByWorkspace(filtered, overview.workspaces),
+  );
+
+  // Split priority buckets for clean visual scanning in priority mode.
+  const blockedList = $derived(filtered.filter((a) => a.status === "blocked"));
+  const activeList = $derived(
+    filtered.filter(
+      (a) => a.status === "subagent_running" || a.status === "working",
+    ),
+  );
+  const doneList = $derived(filtered.filter((a) => a.status === "done"));
+  const idleList = $derived(
+    filtered.filter(
+      (a) =>
+        a.status !== "blocked" &&
+        a.status !== "subagent_running" &&
+        a.status !== "working" &&
+        a.status !== "done",
+    ),
+  );
+  const hasNonIdle = $derived(
+    blockedList.length + activeList.length + doneList.length > 0,
+  );
+  const showIdleItems = $derived(
+    filter === "idle" || !hasNonIdle || idleExpanded || !compact,
+  );
+</script>
+
+{#snippet paneRow(agent: Agent, showWorkspace: boolean)}
+  {@const tone = statusTone(agent.status)}
+  {@const subCount = runningSubagentCount(agent)}
+  {@const isSelected = selectedPaneId === agent.pane_id}
+  {@const isBlocked = agent.status === "blocked"}
+  {@const preview = panePreviewLine(agent)}
+  <div
+    class="pane-item"
+    class:selected={isSelected}
+    class:blocked={isBlocked}
+    class:tone-sub={tone === "sub"}
+    class:tone-done={tone === "done"}
+    class:tone-work={tone === "work"}
+  >
+    <button
+      type="button"
+      class="pane-row-btn"
+      data-pane={agent.pane_id}
+      aria-current={isSelected ? "true" : undefined}
+      aria-label={`${agent.name} (${statusLabel(agent.status)})${subCount > 0 ? ` サブエージェント${subCount}件稼働` : ""}`}
+      onclick={() => onselect(agent)}
+    >
+      <div class="pane-row-top">
+        <span class="pane-name-wrap">
+          <span class={`status-dot ${tone}`}></span>
+          <span class="pane-name">{agent.name}</span>
+          {#if showWorkspace && agent.workspace}
+            <span class="pane-ws">{agent.workspace}</span>
+          {/if}
+        </span>
+        <span class="pane-badges">
+          {#if subCount > 0}
+            <span class="pill pill-sub mono">Sub×{subCount}</span>
+          {/if}
+          {#if agent.tasks?.linked && agent.tasks.ready_count != null}
+            <span class="pill pill-accent mono">
+              ready {agent.tasks.ready_count}件
+            </span>
+          {/if}
+          <span class={`status-tag ${tone}`}>
+            {agent.harness ? statusLabel(agent.status) : "端末"}
+          </span>
+        </span>
+      </div>
+      {#if preview}
+        <div
+          class="pane-preview"
+          class:danger={isBlocked}
+          class:sub={tone === "sub"}
+          class:done={tone === "done"}
+        >
+          {preview}
+        </div>
+      {/if}
+    </button>
+
+    {#if isBlocked}
+      <div
+        class="blocked-actions"
+        role="group"
+        aria-label={`${agent.name} の承認操作`}
+      >
+        <button
+          type="button"
+          class="btn sm primary"
+          disabled={approvingPane === agent.pane_id}
+          onclick={() => onapprove(agent)}
+        >
+          {approvingPane === agent.pane_id ? "送信中…" : "OK (Enter)"}
+        </button>
+        <button type="button" class="btn sm" onclick={() => onselect(agent)}>
+          画面を開く
+        </button>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+<div class="pane-list-shell">
+  <div class="filter-bar">
+    <div class="filter-chips" role="group" aria-label="状態フィルタ">
+      <button
+        type="button"
+        class="chip"
+        class:active={filter === "all"}
+        onclick={() => (filter = "all")}
+      >
+        すべて <span class="mono">{counts.all}</span>
+      </button>
+      <button
+        type="button"
+        class="chip"
+        class:active={filter === "attention"}
+        class:chip-danger={counts.blocked > 0 && filter !== "attention"}
+        onclick={() => (filter = "attention")}
+      >
+        出番 <span class="mono">{counts.attention}</span>
+      </button>
+      <button
+        type="button"
+        class="chip"
+        class:active={filter === "running"}
+        class:chip-sub={counts.subagent_running > 0 && filter !== "running"}
+        onclick={() => (filter = "running")}
+      >
+        稼働 <span class="mono">{counts.running}</span>
+      </button>
+      <button
+        type="button"
+        class="chip"
+        class:active={filter === "idle"}
+        onclick={() => (filter = "idle")}
+      >
+        待機 <span class="mono">{counts.idle}</span>
+      </button>
+    </div>
+
+    {#if !compact}
+      <div
+        class="seg-group view-mode-toggle"
+        role="group"
+        aria-label="一覧の並び方"
+      >
+        <button
+          type="button"
+          class="seg"
+          class:active={groupMode === "workspace"}
+          onclick={() => (groupMode = "workspace")}
+        >
+          WS別
+        </button>
+        <button
+          type="button"
+          class="seg"
+          class:active={groupMode === "priority"}
+          onclick={() => (groupMode = "priority")}
+        >
+          優先順
+        </button>
+      </div>
+    {/if}
+  </div>
+
+  <div class="pane-list-scroll" role="list" aria-label="pane 一覧">
+    {#if filtered.length === 0}
+      <p class="list-empty">該当する pane はありません。</p>
+    {:else if groupMode === "workspace" && !compact}
+      {#each workspaceGroups as group (group.heading.id)}
+        <section
+          class="ws-section"
+          aria-label={group.heading.label || group.heading.id}
+        >
+          <div class="section-label-row">
+            <span class="section-label">
+              {group.heading.label || group.heading.id}
+              <span class="mono section-count">{group.members.length}</span>
+            </span>
+            {#if onmanageworkspace}
+              <button
+                type="button"
+                class="ws-manage-btn"
+                aria-label={`${group.heading.label || group.heading.id} を管理`}
+                onclick={() => onmanageworkspace(group.heading)}
+              >
+                <Icon name="settings" />
+              </button>
+            {/if}
+          </div>
+          <div class="pane-stack">
+            {#each group.members as agent (agent.pane_id)}
+              <div role="listitem">
+                {@render paneRow(agent, false)}
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/each}
+    {:else}
+      {#if blockedList.length > 0}
+        <section class="priority-section" aria-label="承認待ち">
+          <div class="section-label-row danger">
+            <span class="section-label">● 承認待ち</span>
+            <span class="mono section-count">{blockedList.length}</span>
+          </div>
+          <div class="pane-stack">
+            {#each blockedList as agent (agent.pane_id)}
+              <div role="listitem">{@render paneRow(agent, true)}</div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if activeList.length > 0}
+        <section class="priority-section" aria-label="稼働中">
+          <div class="section-label-row sub">
+            <span class="section-label">● 稼働中（子 / 実行中）</span>
+            <span class="mono section-count">{activeList.length}</span>
+          </div>
+          <div class="pane-stack">
+            {#each activeList as agent (agent.pane_id)}
+              <div role="listitem">{@render paneRow(agent, true)}</div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if doneList.length > 0}
+        <section class="priority-section" aria-label="完了">
+          <div class="section-label-row done">
+            <span class="section-label">● 完了・人間の出番</span>
+            <span class="mono section-count">{doneList.length}</span>
+          </div>
+          <div class="pane-stack">
+            {#each doneList as agent (agent.pane_id)}
+              <div role="listitem">{@render paneRow(agent, true)}</div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if idleList.length > 0}
+        <section class="priority-section" aria-label="待機中">
+          {#if compact && hasNonIdle && filter !== "idle"}
+            <button
+              type="button"
+              class="idle-collapse-btn"
+              aria-expanded={idleExpanded}
+              onclick={() => (idleExpanded = !idleExpanded)}
+            >
+              <span>
+                <Icon name={idleExpanded ? "chevron-down" : "chevron-right"} />
+                待機中（{idleList.length}件）
+              </span>
+              <span class="idle-names">
+                {idleList
+                  .slice(0, 3)
+                  .map((a) => a.name)
+                  .join(", ")}{idleList.length > 3 ? " 他" : ""}
+              </span>
+            </button>
+          {:else}
+            <div class="section-label-row">
+              <span class="section-label">待機中</span>
+              <span class="mono section-count">{idleList.length}</span>
+            </div>
+          {/if}
+          {#if showIdleItems}
+            <div class="pane-stack">
+              {#each idleList as agent (agent.pane_id)}
+                <div role="listitem">{@render paneRow(agent, true)}</div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {/if}
+    {/if}
+  </div>
+</div>
+
+<style>
+  .pane-list-shell {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  .filter-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .filter-chips {
+    display: flex;
+    gap: 5px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    width: 100%;
+  }
+  .filter-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .view-mode-toggle {
+    align-self: flex-end;
+  }
+  .pane-list-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ws-section,
+  .priority-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .section-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 4px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .section-label-row.danger {
+    color: var(--danger);
+  }
+  .section-label-row.sub {
+    color: var(--sub);
+  }
+  .section-label-row.done {
+    color: var(--done);
+  }
+  .section-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .section-count {
+    font-size: 10.5px;
+    opacity: 0.85;
+  }
+  .ws-manage-btn {
+    display: grid;
+    width: 26px;
+    height: 26px;
+    place-items: center;
+    border: 0;
+    border-radius: 6px;
+    color: var(--muted);
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .ws-manage-btn:hover {
+    color: var(--on-surface);
+    background: var(--surface-hover);
+  }
+  .pane-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pane-item {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--surface-raised);
+    overflow: hidden;
+    transition: border-color 120ms ease;
+  }
+  .pane-item.selected {
+    border-color: var(--accent);
+    background: var(--surface-selected);
+  }
+  .pane-item.blocked {
+    border-color: var(--danger-border);
+    border-left: 3.5px solid var(--danger);
+    background: var(--danger-subtle);
+  }
+  .pane-item.tone-sub:not(.blocked) {
+    border-left: 3px solid var(--sub);
+  }
+  .pane-item.tone-work:not(.blocked) {
+    border-left: 3px solid var(--work);
+  }
+  .pane-item.tone-done:not(.blocked) {
+    border-left: 3px solid var(--done);
+  }
+  .pane-row-btn {
+    display: flex;
+    width: 100%;
+    min-height: 44px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 0;
+    color: var(--on-surface);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+  .pane-row-btn:hover {
+    background: var(--surface-hover);
+  }
+  .pane-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+  }
+  .pane-name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+  .pane-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pane-ws {
+    font-size: 10.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 1;
+  }
+  .pane-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .status-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .status-tag.danger {
+    color: var(--danger);
+  }
+  .status-tag.sub {
+    color: var(--sub);
+  }
+  .status-tag.work {
+    color: var(--work);
+  }
+  .status-tag.done {
+    color: var(--done);
+  }
+  .status-tag.idle {
+    color: var(--muted);
+  }
+  .pane-preview {
+    padding-left: 15px;
+    font-size: 11.5px;
+    color: var(--on-surface-sub);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    width: 100%;
+  }
+  .pane-preview.danger {
+    color: var(--danger);
+    font-family: var(--mono);
+  }
+  .pane-preview.sub {
+    color: var(--sub);
+  }
+  .pane-preview.done {
+    color: var(--done);
+  }
+  .blocked-actions {
+    display: flex;
+    gap: 6px;
+    padding: 0 10px 8px;
+  }
+  .blocked-actions .btn {
+    flex: 1;
+    min-height: 32px;
+  }
+  .idle-collapse-btn {
+    display: flex;
+    width: 100%;
+    min-height: 40px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--surface-raised);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .idle-collapse-btn > span:first-child {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .idle-names {
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .list-empty {
+    margin: 24px 0;
+    text-align: center;
+    font-size: 13px;
+    color: var(--muted);
+  }
+</style>

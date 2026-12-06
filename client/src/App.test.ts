@@ -1,183 +1,183 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/svelte";
-import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App.svelte";
-const agent = {
-  pane_id: "w:p",
-  name: "codex",
-  workspace: "work",
+
+const agentA = {
+  pane_id: "w1:p1",
+  name: "agent-talk",
+  workspace: "home-server",
   workspace_id: "w1",
   tab_id: "w1:t1",
-  cwd: "/work",
-  harness: "codex",
-  status: "idle",
-  session_id: "s",
-  terminal_id: "t",
+  cwd: "/work/agent-talkd",
+  harness: "agy",
+  status: "subagent_running",
+  session_id: "s1",
+  terminal_id: "t1",
   conversation: "native",
+  subagents: [
+    {
+      conversation_id: "sub-1",
+      role: "UI Implementer",
+      prompt: "build UI",
+      status: "running",
+      latest_step: 2,
+      latest_tool: "cargo test",
+    },
+  ],
 };
+
+const agentB = {
+  pane_id: "w1:p2",
+  name: "moca",
+  workspace: "home-server",
+  workspace_id: "w1",
+  tab_id: "w1:t1",
+  cwd: "/work/moca",
+  harness: "codex",
+  status: "blocked",
+  session_id: "s2",
+  terminal_id: "t2",
+  conversation: "native",
+  preview: "Allow git push?",
+};
+
+function stubMedia(desktop: boolean) {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      matches: desktop && query.includes("960"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  );
+}
+
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
+  stubMedia(true);
+  vi.stubGlobal("EventSource", undefined);
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (path: string) =>
-      path === "/api/agents"
-        ? Response.json({ agents: [agent], workspaces: [], tabs: [] })
-        : Response.json({
-            pane_id: "w:p",
-            session_id: "s",
-            messages: [],
-            truncated: false,
-            older_cursor: null,
-            next_cursor: "cursor-1",
-            has_more: false,
-          }),
-    ),
+    vi.fn(async (path: string) => {
+      if (path === "/api/agents") {
+        return Response.json({
+          agents: [agentA, agentB],
+          workspaces: [{ id: "w1", workspace_id: "w1", label: "home-server" }],
+          tabs: [{ id: "w1:t1", workspace_id: "w1", label: "1" }],
+        });
+      }
+      if (path === "/api/snippets") {
+        return Response.json({
+          snippets: [
+            {
+              id: "snip-1",
+              title: "差分レビュー",
+              body: "今の差分をレビューしてください。",
+              category: "レビュー",
+              order: 10,
+              variables: [],
+            },
+          ],
+        });
+      }
+      if (path === "/api/presets") {
+        return Response.json({
+          presets: [
+            {
+              id: "agy",
+              name: "Antigravity CLI (agy)",
+              kind: "agy",
+              args: [],
+              cwd: "/work",
+              order: 10,
+            },
+          ],
+        });
+      }
+      if (path.startsWith("/api/tasks/summary")) {
+        return Response.json({
+          configured: false,
+          available: false,
+          counts: { ideas: 0, draft: 0, ready: 0, wip: 0, blocked: 0, done: 0 },
+          projects: [],
+          tags: [],
+          tasks: [],
+        });
+      }
+      if (path === "/api/kinds") {
+        return Response.json({ kinds: ["agy", "codex", "claude"] });
+      }
+      if (path.startsWith("/api/conversation")) {
+        const params = new URL(path, "http://localhost").searchParams;
+        return Response.json({
+          pane_id: params.get("pane") ?? "w1:p2",
+          session_id: params.get("session") ?? "s2",
+          messages: [],
+          truncated: false,
+          older_cursor: null,
+          next_cursor: "c1",
+          has_more: false,
+        });
+      }
+      return Response.json({ status: "submitted" });
+    }),
   );
 });
+
 afterEach(() => vi.unstubAllGlobals());
-it("opens a target and renders its native conversation", async () => {
-  render(App);
-  await fireEvent.click(
-    await screen.findByRole("button", { name: /codex.*idle/ }),
-  );
-  await screen.findByRole("region", { name: "会話・報告" });
-  expect(window.location.search).toBe("?pane=w%3Ap");
-  expect(screen.queryByText("Letters")).toBeNull();
-});
-it("keeps a missing deep-link and explains its absence", async () => {
-  window.history.replaceState(null, "", "/agent?pane=missing");
-  render(App);
-  await screen.findByText(/この agent は見つかりません/);
-  expect(window.location.search).toBe("?pane=missing");
-});
-it("starts an agent in a new pane, renames it, and closes panes and workspaces", async () => {
-  const shell = {
-    ...agent,
-    pane_id: "w1:p2",
-    terminal_id: "t2",
-    name: "build",
-    harness: "",
-    status: "unknown",
-    conversation: "terminal",
-  };
-  const started = {
-    ...agent,
-    pane_id: "w1:p3",
-    terminal_id: "t3",
-    name: "agy-3",
-    harness: "agy",
-    status: "blocked",
-    conversation: "terminal",
-  };
-  let panes = [agent, shell];
+
+it("renders PC 2-pane cockpit, supports j/k navigation, and requires confirmation to close a pane", async () => {
   const writes: [string, unknown][] = [];
+  const baseFetch = globalThis.fetch;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string, init?: RequestInit) => {
       if (init?.method === "POST") {
         writes.push([path, JSON.parse(String(init.body))]);
-        if (path === "/api/panes") {
-          panes = [...panes, started];
-          return Response.json({ pane_id: "w1:p3", started: true });
-        }
-        if (path === "/api/panes/close") {
-          panes = panes.filter((p) => p.pane_id !== "w1:p3");
+        if (path === "/api/panes/close")
           return Response.json({ status: "closed" });
-        }
-        if (path === "/api/workspaces/close")
-          return Response.json({ status: "closed" });
-        return Response.json({ status: "renamed" });
       }
-      if (path === "/api/agents")
-        return Response.json({
-          agents: panes,
-          workspaces: [{ id: "w1", workspace_id: "w1", label: "work" }],
-          tabs: [{ id: "w1:t1", workspace_id: "w1", label: "1" }],
-        });
-      if (path === "/api/kinds")
-        return Response.json({ kinds: ["claude", "agy"] });
-      if (path.startsWith("/api/terminal"))
-        return Response.json({
-          pane_id: "w1:p3",
-          terminal_id: "t3",
-          session_id: "s",
-          start: 0,
-          rows: ["Trust this folder?"],
-          live: 0,
-          captured_at: 1,
-        });
-      return Response.json({
-        pane_id: "w:p",
-        session_id: "s",
-        messages: [],
-        truncated: false,
-        older_cursor: null,
-        next_cursor: "c",
-        has_more: false,
-      });
+      return baseFetch(path, init);
     }),
   );
+
   render(App);
-  const shellButton = await screen.findByRole("button", { name: /build/ });
-  expect(shellButton.textContent).toContain("端末");
-  await fireEvent.click(
-    screen.getByRole("button", { name: "新しい agent を起こす" }),
-  );
-  await fireEvent.change(await screen.findByLabelText("CLI の種類"), {
-    target: { value: "agy" },
-  });
-  await screen.findByRole("option", { name: "agy" });
-  await fireEvent.change(screen.getByLabelText("CLI の種類"), {
-    target: { value: "agy" },
-  });
-  await fireEvent.change(screen.getByLabelText("置き場所"), {
-    target: { value: "tab:w1" },
-  });
-  await fireEvent.click(screen.getByRole("button", { name: "起こす" }));
-  await screen.findByText("Trust this folder?");
-  expect(window.location.search).toBe("?pane=w1%3Ap3");
-  expect(writes[0]).toEqual([
-    "/api/panes",
-    {
-      placement: { kind: "tab", workspace_id: "w1" },
-      cwd: "/work",
-      kind: "agy",
-      name: null,
-    },
-  ]);
-  await fireEvent.click(screen.getByRole("button", { name: "メニュー" }));
-  await fireEvent.click(
-    screen.getByRole("button", { name: "この pane の名前・閉じる" }),
-  );
-  await fireEvent.input(screen.getByLabelText("名前"), {
-    target: { value: "reviewer" },
-  });
-  await fireEvent.click(screen.getByRole("button", { name: "名前を保存" }));
-  await waitFor(() =>
-    expect(writes[1]).toEqual([
-      "/api/rename",
-      { kind: "agent", pane_id: "w1:p3", session_id: "s", name: "reviewer" },
-    ]),
-  );
-  await fireEvent.click(screen.getByRole("button", { name: "メニュー" }));
-  await fireEvent.click(
-    screen.getByRole("button", { name: "この pane の名前・閉じる" }),
-  );
+  // Highest-priority pane (blocked moca) is selected first in desktop 2-pane mode.
+  await screen.findByRole("heading", { name: "moca" });
+
+  // Press j to move to next pane (agent-talk).
+  await fireEvent.keyDown(window, { key: "j" });
+  await screen.findByRole("heading", { name: "agent-talk" });
+  expect(window.location.search).toBe("?pane=w1%3Ap1");
+
+  // Open ⋮ menu -> この pane を閉じる -> confirmation dialog -> confirm.
+  await fireEvent.click(screen.getByRole("button", { name: "pane メニュー" }));
   await fireEvent.click(
     screen.getByRole("button", { name: "この pane を閉じる" }),
   );
-  await screen.findByRole("heading", { name: "Herdr の pane" });
-  expect(writes[2]).toEqual([
-    "/api/panes/close",
-    { pane_id: "w1:p3", session_id: "s" },
-  ]);
-  await fireEvent.click(screen.getByRole("button", { name: "work を管理" }));
+  await screen.findByText(/本当に閉じますか/);
+  expect(writes).toHaveLength(0);
   await fireEvent.click(
-    screen.getByRole("button", { name: "workspace を閉じる" }),
+    screen.getByRole("button", { name: "この pane を閉じる" }),
   );
   await waitFor(() =>
-    expect(writes[3]).toEqual([
-      "/api/workspaces/close",
-      { workspace_id: "w1", terminals: ["t", "t2"] },
+    expect(writes[0]).toEqual([
+      "/api/panes/close",
+      { pane_id: "w1:p1", session_id: "s1" },
     ]),
   );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "pane を閉じる確認" }),
+    ).toBeNull(),
+  );
+});
+
+it("keeps a missing deep-link and explains its absence on mobile", async () => {
+  stubMedia(false);
+  window.history.replaceState(null, "", "/agent?pane=missing");
+  render(App);
+  await screen.findByText(/この agent は見つかりません/);
+  expect(window.location.search).toBe("?pane=missing");
 });

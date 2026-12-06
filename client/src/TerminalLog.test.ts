@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import TerminalLog from "./TerminalLog.svelte";
-import ConversationPanel from "./ConversationPanel.svelte";
+import DetailPane from "./DetailPane.svelte";
 import type { Agent } from "./api";
 afterEach(() => vi.unstubAllGlobals());
 const props = {
@@ -78,14 +78,13 @@ it("shows a terminal agent's replies in 会話 and points the sender there", asy
       : rows(0, ["> 依頼", "返答の本文"], 1),
   );
   vi.stubGlobal("fetch", fetcher);
-  render(ConversationPanel, { agent, available: true, connected: true });
+  render(DetailPane, { agent, available: true, connected: true });
   await waitFor(() => expect(log()).toBe("> 依頼\n返答の本文"));
-  await fireEvent.click(screen.getByRole("button", { name: /手紙/ }));
-  await fireEvent.input(screen.getByRole("textbox", { name: "本文" }), {
+  await fireEvent.input(screen.getByRole("textbox", { name: /指示本文/ }), {
     target: { value: "作業中でも追加の依頼" },
   });
   await fireEvent.click(screen.getByRole("button", { name: "送信" }));
-  await screen.findByText(/会話の端末出力で確認できます/);
+  await screen.findByText(/送信を受け付けました/);
   expect(
     fetcher.mock.calls.some((call) =>
       String(call[0]).startsWith("/api/conversation"),
