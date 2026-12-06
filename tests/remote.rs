@@ -1400,3 +1400,620 @@ fn sse_events_streams_snapshot_subagent_completion_and_blocked_transitions() {
     assert_eq!(name, "agents_changed", "new pane triggers agents_changed");
     assert_eq!(data["added"], json!(["w1:p9"]), "added pane reported");
 }
+
+fn start_with_bin_dir(
+    fixture: &support::HerdrFixture,
+    home: &std::path::Path,
+    bin_dir: &std::path::Path,
+) -> (Process, u16) {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve a free local port")
+        .port();
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![bin_dir.to_path_buf()];
+    path_entries.extend(std::env::split_paths(&base_path));
+    let joined_path = std::env::join_paths(path_entries).expect("join PATH");
+    let process = Process(
+        Command::new(env!("CARGO_BIN_EXE_agent-talk"))
+            .arg("daemon")
+            .env("HOME", home)
+            .env("PATH", joined_path)
+            .env("HERDR_SOCKET_PATH", fixture.socket())
+            .env("HERDR_SESSION", "ignored-when-a-socket-is-given")
+            .env_remove("AGENT_TALK_HERDR_SOCKET")
+            .env("PORT", port.to_string())
+            .env("AGENT_TALK_HTTP_ADDR", "invalid-legacy-address")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn agent-talk daemon"),
+    );
+    for attempt in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(attempt < 99, "daemon did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    (process, port)
+}
+
+fn install_fake_herdr(dir: &std::path::Path, state_dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64, json, os, signal, sys, time
+
+state_dir = {state_dir:?}
+args = sys.argv[1:]
+if len(args) < 4 or args[0:2] != ["terminal", "session"]:
+    sys.stderr.write(f"unexpected args: {{args}}\n")
+    sys.exit(2)
+
+mode = args[2]
+pane = args[3]
+cols, rows = 80, 24
+i = 4
+while i < len(args):
+    if args[i] == "--cols" and i + 1 < len(args):
+        cols = int(args[i + 1])
+        i += 2
+    elif args[i] == "--rows" and i + 1 < len(args):
+        rows = int(args[i + 1])
+        i += 2
+    else:
+        i += 1
+
+pid = os.getpid()
+with open(os.path.join(state_dir, "pids.log"), "a", encoding="utf-8") as f:
+    f.write(f"{{pid}} {{mode}} {{pane}} {{cols}} {{rows}} {{os.environ.get('HERDR_SOCKET_PATH', '')}}\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def frame(seq, text, width=None, height=None, full=False):
+    emit({{
+        "type": "terminal.frame",
+        "seq": seq,
+        "full": full,
+        "width": width or cols,
+        "height": height or rows,
+        "encoding": "ansi",
+        "bytes": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+    }})
+
+if mode == "control":
+    if os.path.exists(os.path.join(state_dir, "external_lock")):
+        emit({{
+            "type": "terminal.closed",
+            "reason": "terminal attach failed: terminal term-1 already has an attached client; retry with --takeover",
+        }})
+        sys.exit(0)
+    frame(1, f"\x1b[32mCTRL:{{pane}}\x1b[0m", full=True)
+    seq = 2
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        cmd = json.loads(raw)
+        with open(os.path.join(state_dir, "commands.log"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(cmd) + "\n")
+        kind = cmd.get("type")
+        if kind == "terminal.release":
+            emit({{"type": "terminal.closed", "reason": "detached"}})
+            sys.exit(0)
+        elif kind == "terminal.input":
+            if cmd.get("text") == "__TAKEOVER__":
+                emit({{"type": "terminal.closed", "reason": "control taken over by another client"}})
+                sys.exit(0)
+            frame(seq, f"INPUT:{{cmd.get('text') or cmd.get('bytes')}}")
+            seq += 1
+        elif kind == "terminal.resize":
+            cols = int(cmd["cols"])
+            rows = int(cmd["rows"])
+            frame(seq, f"RESIZE:{{cols}}x{{rows}}", width=cols, height=rows, full=True)
+            seq += 1
+        elif kind == "terminal.scroll":
+            frame(seq, f"SCROLL:{{cmd['direction']}}:{{cmd['lines']}}")
+            seq += 1
+        elif kind == "terminal.mouse":
+            frame(seq, f"MOUSE:{{cmd['action']}}:{{cmd.get('button', '')}}:{{cmd['column']}},{{cmd['row']}}")
+            seq += 1
+    sys.exit(0)
+elif mode == "observe":
+    frame(1, f"\x1b[36mOBS:{{pane}}\x1b[0m", full=True)
+    seq = 2
+    while True:
+        time.sleep(0.05)
+        if os.path.exists(os.path.join(state_dir, "close_observe")):
+            emit({{"type": "terminal.closed", "reason": "pane closed"}})
+            sys.exit(0)
+        if os.path.exists(os.path.join(state_dir, "emit_observe_update")) and seq == 2:
+            frame(seq, "LIVE_BROADCAST_FRAME")
+            seq += 1
+"#,
+        state_dir = state_dir.to_string_lossy()
+    );
+    let path = dir.join("herdr");
+    std::fs::write(&path, script).expect("write fake herdr");
+    let mut perms = std::fs::metadata(&path)
+        .expect("fake herdr metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod fake herdr");
+}
+
+fn pid_is_gone_and_not_zombie(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    match std::fs::read_to_string(stat_path) {
+        Err(_) => true,
+        Ok(content) => content
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|state| state == 'X'),
+    }
+}
+
+async fn next_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for WebSocket message")
+            .expect("WebSocket stream stayed open")
+            .expect("WebSocket frame decoded cleanly");
+        match frame {
+            Message::Text(text) => {
+                return serde_json::from_str(&text)
+                    .unwrap_or_else(|err| panic!("invalid JSON from WebSocket ({err}): {text}"));
+            }
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => panic!("unexpected WebSocket frame: {other:?}"),
+        }
+    }
+}
+
+async fn next_ws_of_type(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_type: &str,
+) -> Value {
+    for _ in 0..16 {
+        let message = next_ws_json(ws).await;
+        if message["type"] == expected_type {
+            return message;
+        }
+    }
+    panic!("did not receive WebSocket message of type `{expected_type}`");
+}
+
+async fn send_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    value: &Value,
+) {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .expect("send WebSocket JSON command");
+}
+
+async fn connect_terminal_ws(
+    port: u16,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = format!("ws://127.0.0.1:{port}{path}");
+    let mut req = url.into_client_request().expect("build ws request");
+    req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{port}")
+            .parse()
+            .expect("same-origin header"),
+    );
+    let (ws, response) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect to terminal WebSocket");
+    assert_eq!(
+        response.status().as_u16(),
+        101,
+        "WebSocket upgrade returns 101 Switching Protocols"
+    );
+    ws
+}
+
+#[test]
+fn terminal_ws_validates_upgrade_origin_and_session() {
+    let home = tempfile::tempdir().expect("create temp HOME");
+    let row = json!({"pane_id":"w1:p2","terminal_id":"term-1","workspace_id":"w1","agent":"agy","agent_status":"idle"});
+    let fixture = support::HerdrFixture::new(&row);
+    let (_process, port) = start(&fixture, home.path());
+    let agents = request(port, "GET", "/api/agents", None, "").1;
+    let token = agents["agents"][0]["session_id"]
+        .as_str()
+        .expect("agent has session token");
+
+    assert_eq!(
+        request(port, "GET", "/api/agents/w1:p2/terminal/ws", None, "").0,
+        400,
+        "plain HTTP GET without WebSocket upgrade headers returns 400"
+    );
+    let ws_headers = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/agents/w1:p2/terminal/ws",
+            None,
+            &format!("{ws_headers}Origin: https://unrelated.example\r\n")
+        )
+        .0,
+        403,
+        "cross-origin WebSocket upgrade is rejected"
+    );
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/agents/w9:p9/terminal/ws",
+            None,
+            ws_headers
+        )
+        .0,
+        404,
+        "unknown pane returns 404 before upgrade"
+    );
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/agents/not-a-pane/terminal/ws",
+            None,
+            ws_headers
+        )
+        .0,
+        400,
+        "invalid pane id returns 400 before upgrade"
+    );
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/agents/w1:p2/terminal/ws?cols=0",
+            None,
+            ws_headers
+        )
+        .0,
+        400,
+        "out-of-range cols returns 400"
+    );
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/api/agents/w1:p2/terminal/ws?session=wrong",
+            None,
+            ws_headers
+        )
+        .0,
+        409,
+        "mismatched session returns 409"
+    );
+    // Existing screen and keys APIs remain intact alongside terminal/ws.
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            &format!("/api/screen?pane=w1%3Ap2&terminal=term-1&session={token}"),
+            None,
+            ""
+        )
+        .0,
+        200,
+        "existing /api/screen stays backward compatible"
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            "/api/keys",
+            Some(&json!({"pane_id":"w1:p2","session_id":token,"keys":["enter"]})),
+            ""
+        )
+        .0,
+        200,
+        "existing /api/keys stays backward compatible"
+    );
+}
+
+type TestWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[tokio::test]
+async fn terminal_ws_streams_observe_switches_control_handles_conflicts_and_reaps_children() {
+    let home = tempfile::tempdir().expect("create temp HOME");
+    let bin_dir = tempfile::tempdir().expect("create fake bin dir");
+    let state_dir = tempfile::tempdir().expect("create fake herdr state dir");
+    install_fake_herdr(bin_dir.path(), state_dir.path());
+
+    let row = json!({"pane_id":"w1:p2","terminal_id":"term-1","workspace_id":"w1","agent":"agy","agent_status":"idle"});
+    let fixture = support::HerdrFixture::new(&row);
+    let (_process, port) = start_with_bin_dir(&fixture, home.path(), bin_dir.path());
+
+    let mut ws_a = connect_terminal_ws(port, "/api/agents/w1:p2/terminal/ws?cols=80&rows=24").await;
+    let mut ws_b = connect_terminal_ws(port, "/api/agents/w1%3Ap2/terminal/ws").await;
+
+    assert_concurrent_observe_and_external_conflict(&mut ws_a, &mut ws_b, state_dir.path()).await;
+    assert_control_commands_and_release(&mut ws_a, &mut ws_b).await;
+    assert_takeover_fallback(&mut ws_b).await;
+
+    // Client A acquires control again, then abruptly disconnects -> child is reaped & slot freed.
+    send_ws_json(&mut ws_a, &json!({"type":"terminal.mode","mode":"control"})).await;
+    assert_eq!(
+        next_ws_of_type(&mut ws_a, "terminal.mode").await["mode"],
+        "control",
+        "client A re-acquires control"
+    );
+    let _ = next_ws_of_type(&mut ws_a, "terminal.frame").await;
+    drop(ws_a);
+    drop(ws_b);
+
+    assert_children_reaped_and_commands_recorded(state_dir.path(), port).await;
+}
+
+async fn assert_concurrent_observe_and_external_conflict(
+    ws_a: &mut TestWs,
+    ws_b: &mut TestWs,
+    state_dir: &std::path::Path,
+) {
+    let mode_a = next_ws_json(ws_a).await;
+    assert_eq!(mode_a["type"], "terminal.mode", "initial mode for client A");
+    assert_eq!(mode_a["mode"], "observe", "client A starts in observe");
+    let frame_a = next_ws_json(ws_a).await;
+    assert_eq!(
+        frame_a["type"], "terminal.frame",
+        "client A gets ANSI frame"
+    );
+    assert_eq!(frame_a["encoding"], "ansi", "frame encoding is ansi");
+
+    let mode_b = next_ws_json(ws_b).await;
+    assert_eq!(mode_b["mode"], "observe", "client B starts in observe");
+    assert_eq!(
+        next_ws_json(ws_b).await["type"],
+        "terminal.frame",
+        "client B concurrently receives observe frame"
+    );
+
+    std::fs::write(state_dir.join("emit_observe_update"), "1").expect("trigger observe update");
+    assert_eq!(
+        next_ws_json(ws_a).await["seq"],
+        2,
+        "observer A receives live stream frame"
+    );
+    assert_eq!(
+        next_ws_json(ws_b).await["seq"],
+        2,
+        "observer B receives live stream frame"
+    );
+
+    // Sending input in observe mode is rejected without switching modes.
+    send_ws_json(ws_a, &json!({"type":"terminal.input","text":"ls\r"})).await;
+    let err_a = next_ws_json(ws_a).await;
+    assert_eq!(err_a["type"], "terminal.error", "observe rejects input");
+    assert_eq!(
+        err_a["code"], "control_required",
+        "error code is control_required"
+    );
+
+    // External controller conflict (e.g. PC TUI holding control) notifies and stays in observe.
+    std::fs::write(state_dir.join("external_lock"), "1").expect("set external lock");
+    send_ws_json(ws_a, &json!({"type":"terminal.mode","mode":"control"})).await;
+    let conflict = next_ws_json(ws_a).await;
+    assert_eq!(conflict["type"], "terminal.mode", "conflict reports mode");
+    assert_eq!(
+        conflict["mode"], "observe",
+        "conflict safely stays in observe"
+    );
+    assert_eq!(
+        conflict["code"], "control_conflict",
+        "external lock reports control_conflict"
+    );
+    std::fs::remove_file(state_dir.join("external_lock")).expect("clear external lock");
+}
+
+async fn assert_control_commands_and_release(ws_a: &mut TestWs, ws_b: &mut TestWs) {
+    // Client A acquires control; client B gets in-process control_conflict.
+    send_ws_json(
+        ws_a,
+        &json!({"type":"terminal.mode","mode":"control","cols":100,"rows":30}),
+    )
+    .await;
+    let ctrl_mode = next_ws_json(ws_a).await;
+    assert_eq!(ctrl_mode["mode"], "control", "client A switched to control");
+    assert_eq!(ctrl_mode["cols"], 100, "control cols reflected");
+    assert_eq!(ctrl_mode["rows"], 30, "control rows reflected");
+    assert_eq!(
+        next_ws_json(ws_a).await["type"],
+        "terminal.frame",
+        "control delivers initial frame"
+    );
+
+    send_ws_json(ws_b, &json!({"type":"terminal.mode","mode":"control"})).await;
+    let busy_b = next_ws_json(ws_b).await;
+    assert_eq!(
+        busy_b["mode"], "observe",
+        "client B stays in observe on conflict"
+    );
+    assert_eq!(
+        busy_b["code"], "control_conflict",
+        "in-process contention reports control_conflict"
+    );
+
+    // Client A sends input, resize, scroll, and mouse commands through control.
+    send_ws_json(ws_a, &json!({"type":"terminal.input","text":"pwd\r"})).await;
+    assert_eq!(
+        next_ws_json(ws_a).await["type"],
+        "terminal.frame",
+        "input triggers frame"
+    );
+    send_ws_json(
+        ws_a,
+        &json!({"type":"terminal.resize","cols":110,"rows":35}),
+    )
+    .await;
+    let resized = next_ws_json(ws_a).await;
+    assert_eq!(resized["width"], 110, "resize width forwarded");
+    assert_eq!(resized["height"], 35, "resize height forwarded");
+    send_ws_json(
+        ws_a,
+        &json!({"type":"terminal.scroll","direction":"up","lines":5}),
+    )
+    .await;
+    assert_eq!(
+        next_ws_json(ws_a).await["type"],
+        "terminal.frame",
+        "scroll forwarded"
+    );
+    send_ws_json(
+        ws_a,
+        &json!({"type":"terminal.mouse","action":"down","button":"left","column":4,"row":2}),
+    )
+    .await;
+    assert_eq!(
+        next_ws_json(ws_a).await["type"],
+        "terminal.frame",
+        "mouse forwarded"
+    );
+
+    // Client A switches back to observe, releasing control cleanly so client B can acquire it.
+    send_ws_json(ws_a, &json!({"type":"terminal.mode","mode":"observe"})).await;
+    let back_obs = next_ws_json(ws_a).await;
+    assert_eq!(back_obs["mode"], "observe", "client A returned to observe");
+    assert_eq!(back_obs["reason"], "released", "release reason reported");
+    assert_eq!(
+        next_ws_json(ws_a).await["type"],
+        "terminal.frame",
+        "observe resumes frames after release"
+    );
+}
+
+async fn assert_takeover_fallback(ws_b: &mut TestWs) {
+    // Client B acquires control, then experiences unexpected takeover -> safe fallback to observe.
+    send_ws_json(ws_b, &json!({"type":"terminal.mode","mode":"control"})).await;
+    assert_eq!(
+        next_ws_json(ws_b).await["mode"],
+        "control",
+        "client B acquires control after client A released"
+    );
+    assert_eq!(
+        next_ws_json(ws_b).await["type"],
+        "terminal.frame",
+        "client B receives control frame"
+    );
+    send_ws_json(
+        ws_b,
+        &json!({"type":"terminal.input","text":"__TAKEOVER__"}),
+    )
+    .await;
+    let fallback = next_ws_json(ws_b).await;
+    assert_eq!(
+        fallback["type"], "terminal.mode",
+        "takeover emits mode fallback"
+    );
+    assert_eq!(
+        fallback["mode"], "observe",
+        "takeover falls back to observe"
+    );
+    assert_eq!(
+        fallback["code"], "control_lost",
+        "takeover reports control_lost"
+    );
+    assert_eq!(
+        next_ws_json(ws_b).await["type"],
+        "terminal.frame",
+        "observe resumes after takeover"
+    );
+}
+
+async fn assert_children_reaped_and_commands_recorded(state_dir: &std::path::Path, port: u16) {
+    let pids_raw = std::fs::read_to_string(state_dir.join("pids.log")).expect("read pids log");
+    let pids: Vec<u32> = pids_raw
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect();
+    assert!(!pids.is_empty(), "spawned herdr child processes recorded");
+    for attempt in 0..40 {
+        if pids.iter().all(|&pid| pid_is_gone_and_not_zombie(pid)) {
+            break;
+        }
+        assert!(
+            attempt < 39,
+            "leftover or zombie herdr child processes remain: {pids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let commands_raw =
+        std::fs::read_to_string(state_dir.join("commands.log")).expect("read commands log");
+    let commands: Vec<Value> = commands_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("command JSON"))
+        .collect();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == &json!({"type":"terminal.input","text":"pwd\r"})),
+        "input command recorded: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == &json!({"type":"terminal.resize","cols":110,"rows":35})),
+        "resize command recorded: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == &json!({"type":"terminal.scroll","direction":"up","lines":5})),
+        "scroll command recorded: {commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| c
+            == &json!({"type":"terminal.mouse","action":"down","button":"left","column":4,"row":2})),
+        "mouse command recorded: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .filter(|c| c["type"] == "terminal.release")
+            .count()
+            >= 2,
+        "terminal.release sent on mode switch and disconnect: {commands:?}"
+    );
+
+    // Confirm a fresh client can still acquire control after the previous abrupt disconnect.
+    let mut ws_c = connect_terminal_ws(port, "/api/agents/w1:p2/terminal/ws").await;
+    assert_eq!(
+        next_ws_json(&mut ws_c).await["mode"],
+        "observe",
+        "fresh client starts in observe"
+    );
+    let _ = next_ws_json(&mut ws_c).await;
+    send_ws_json(&mut ws_c, &json!({"type":"terminal.mode","mode":"control"})).await;
+    assert_eq!(
+        next_ws_json(&mut ws_c).await["mode"],
+        "control",
+        "control slot was freed on disconnect"
+    );
+    drop(ws_c);
+}

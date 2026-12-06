@@ -248,6 +248,11 @@ impl Herdr {
         }
     }
 
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// # Errors
     /// Returns an error if Herdr cannot provide a valid session snapshot.
     pub async fn list(&self) -> Result<Overview> {

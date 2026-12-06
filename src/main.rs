@@ -5,6 +5,7 @@ mod events;
 mod herdr;
 mod history;
 mod images;
+mod terminal_ws;
 mod update;
 
 use anyhow::{Result, bail};

@@ -32,6 +32,7 @@ use crate::{
     events::{self, EventHub},
     herdr::{Format, Herdr, Placement, Rename, Rows},
     history, images,
+    terminal_ws::{self, ControlRegistry},
 };
 
 mod embedded {
@@ -99,6 +100,7 @@ type HttpResponse = Response<HttpBody>;
 struct Console {
     herdr: Arc<Herdr>,
     events: EventHub,
+    controls: Arc<ControlRegistry>,
     home: PathBuf,
     images: PathBuf,
     // Prevent two browser submissions from interleaving in a terminal input field.
@@ -119,6 +121,7 @@ pub async fn run(config: Config) -> Result<()> {
     let console = Arc::new(Console {
         herdr,
         events,
+        controls: Arc::new(ControlRegistry::new()),
         images: images::directory(&config.home),
         home: config.home,
         input: Mutex::new(()),
@@ -152,7 +155,10 @@ pub async fn run(config: Config) -> Result<()> {
                         async move { Ok::<_, Infallible>(handle(console, request).await) }
                     });
                     if let Err(error) = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service).await {
+                        .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades()
+                        .await
+                    {
                         tracing::debug!(%error, "HTTP connection closed");
                     }
                 });
@@ -177,12 +183,7 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
         }
         (&Method::GET, "/api/events") => sse_events(&console).await,
         (&Method::GET, path) if path.starts_with("/api/agents/") => {
-            agent_subroute(
-                &console,
-                &path["/api/agents/".len()..],
-                request.uri().query(),
-            )
-            .await
+            agent_subroute(&console, request).await
         }
         (&Method::GET, "/api/kinds") => match console.herdr.kinds().await {
             Ok(kinds) => json_response(StatusCode::OK, &json!({"kinds":kinds})),
@@ -798,7 +799,7 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
     Ok(fields)
 }
 
-fn decode(value: &str) -> Result<String> {
+pub(crate) fn decode(value: &str) -> Result<String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -844,17 +845,106 @@ fn response(status: StatusCode, mime: &str, body: Bytes) -> HttpResponse {
         .expect("static response headers are valid")
 }
 
-async fn agent_subroute(console: &Console, rest: &str, query: Option<&str>) -> HttpResponse {
+async fn agent_subroute(console: &Console, request: Request<Incoming>) -> HttpResponse {
+    let rest = request.uri().path()["/api/agents/".len()..].to_owned();
     if let Some((raw_id, tail)) = rest.split_once('/') {
-        if tail == "conversation" && !raw_id.is_empty() {
-            return agent_conversation(console, raw_id, query).await;
+        if raw_id.is_empty() {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません");
         }
-        return error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません");
+        return match tail {
+            "conversation" => agent_conversation(console, raw_id, request.uri().query()).await,
+            "terminal/ws" => agent_terminal_ws(console, raw_id, request).await,
+            _ => error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません"),
+        };
     }
     if rest.is_empty() {
         return error_response(StatusCode::NOT_FOUND, "not_found", "この API はありません");
     }
-    agent_detail(console, rest).await
+    agent_detail(console, &rest).await
+}
+
+async fn agent_terminal_ws(
+    console: &Console,
+    raw_id: &str,
+    request: Request<Incoming>,
+) -> HttpResponse {
+    if !same_origin(request.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "同じサイトから接続してください",
+        );
+    }
+    let Ok(pane_id) = decode(raw_id) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "宛先を確認してください",
+        );
+    };
+    if let Err(error) = crate::herdr::validate_pane(&pane_id) {
+        return adapter_error(&error);
+    }
+    let Ok(query) = terminal_ws::parse_ws_query(request.uri().query().unwrap_or_default()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "端末接続の指定を確認してください",
+        );
+    };
+    let Ok(accept_key) = terminal_ws::validate_upgrade_headers(request.headers()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_websocket_upgrade",
+            "WebSocket 接続として要求してください",
+        );
+    };
+    let overview = match console.herdr.list().await {
+        Ok(overview) => overview,
+        Err(error) => return adapter_error(&error),
+    };
+    let Some(agent) = overview
+        .agents
+        .into_iter()
+        .find(|agent| agent.pane_id == pane_id)
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "指定されたペインが見つかりません",
+        );
+    };
+    if let Some(expected_session) = &query.session
+        && agent.session_id != *expected_session
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "session_changed",
+            "対象のセッションが変わりました。一覧から確認し直してください",
+        );
+    }
+    let herdr_socket = console.herdr.socket().to_path_buf();
+    let controls = Arc::clone(&console.controls);
+    tokio::spawn(async move {
+        match hyper::upgrade::on(request).await {
+            Ok(upgraded) => {
+                terminal_ws::serve(upgraded, herdr_socket, pane_id, query, controls).await;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "WebSocket upgrade failed");
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header("sec-websocket-accept", accept_key)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "same-origin")
+        .body(HttpBody::Full(Full::new(Bytes::new())))
+        .expect("WebSocket upgrade response headers are valid")
 }
 
 async fn agent_detail(console: &Console, raw_id: &str) -> HttpResponse {
@@ -914,9 +1004,20 @@ async fn agent_conversation(console: &Console, raw_id: &str, query: Option<&str>
             "履歴取得の指定を確認してください",
         );
     }
-    let agent = match console.herdr.get(&pane_id).await {
-        Ok(agent) => agent,
+    let overview = match console.herdr.list().await {
+        Ok(overview) => overview,
         Err(error) => return adapter_error(&error),
+    };
+    let Some(agent) = overview
+        .agents
+        .into_iter()
+        .find(|agent| agent.pane_id == pane_id)
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "指定されたペインが見つかりません",
+        );
     };
     if let Some(expected_session) = query.get("session")
         && agent.session_id != *expected_session
