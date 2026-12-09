@@ -284,7 +284,10 @@ impl Herdr {
                     .and_then(Value::as_object),
             ) {
                 for (key, value) in agent {
-                    row.entry(key.clone()).or_insert_with(|| value.clone());
+                    let missing_or_null = row.get(key).is_none_or(Value::is_null);
+                    if missing_or_null && !value.is_null() {
+                        row.insert(key.clone(), value.clone());
+                    }
                 }
             }
             let row = &row;

@@ -17,6 +17,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function validSubagent(value: unknown): value is SubagentSummary {
+  return (
+    isRecord(value) &&
+    typeof value.conversation_id === "string" &&
+    typeof value.role === "string" &&
+    typeof value.prompt === "string" &&
+    typeof value.status === "string"
+  );
+}
+
 function validHeadings(value: unknown): value is Heading[] {
   return (
     Array.isArray(value) &&
@@ -63,9 +73,10 @@ export function applySseMessage(
       typeof payload.herdr_status === "string"
         ? payload.herdr_status
         : undefined;
-    const subagents = Array.isArray(payload.subagents)
-      ? (payload.subagents as SubagentSummary[])
-      : undefined;
+    const subagents =
+      Array.isArray(payload.subagents) && payload.subagents.every(validSubagent)
+        ? payload.subagents
+        : undefined;
     const preview =
       payload.preview === null || typeof payload.preview === "string"
         ? payload.preview

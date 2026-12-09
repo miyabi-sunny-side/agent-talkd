@@ -131,7 +131,9 @@ pub fn diff_overviews(prev: &Overview, next: &Overview) -> Vec<SseEvent> {
                 }))
                 .expect("agent_status serializes"),
             });
-        } else if !subagents_changed && agent_metadata_changed(prev_agent, next_agent) {
+        } else if (!subagents_changed && agent_metadata_changed(prev_agent, next_agent))
+            || (subagents_changed && agent_non_preview_metadata_changed(prev_agent, next_agent))
+        {
             events.push(SseEvent {
                 event: "agent_updated",
                 data: serde_json::to_string(&json!({
@@ -155,7 +157,7 @@ fn same_subagents(left: &[SubagentSummary], right: &[SubagentSummary]) -> bool {
             .all(|(a, b)| a.same_progress(b))
 }
 
-fn agent_metadata_changed(prev: &Agent, next: &Agent) -> bool {
+fn agent_non_preview_metadata_changed(prev: &Agent, next: &Agent) -> bool {
     prev.name != next.name
         || prev.workspace != next.workspace
         || prev.cwd != next.cwd
@@ -163,8 +165,11 @@ fn agent_metadata_changed(prev: &Agent, next: &Agent) -> bool {
         || prev.session_id != next.session_id
         || prev.conversation != next.conversation
         || prev.agent_session != next.agent_session
-        || prev.preview != next.preview
         || prev.tasks != next.tasks
+}
+
+fn agent_metadata_changed(prev: &Agent, next: &Agent) -> bool {
+    agent_non_preview_metadata_changed(prev, next) || prev.preview != next.preview
 }
 
 /// Fetch a Herdr overview and enrich every `agy` agent from its local transcript
@@ -351,9 +356,16 @@ async fn run_active_monitor(ctx: &MonitorContext, mut current: Overview) {
     let mut watched_panes = pane_id_set(&current);
     let mut file_stamps = collect_file_stamps(&current, &ctx.home).await;
     let mut stream = connect_stream(&ctx.herdr, &current).await;
-    {
-        *ctx.state.lock().await = HubState::Ready(current.clone());
-        ctx.ready.notify_waiters();
+    let recovered_from_error = {
+        let mut guard = ctx.state.lock().await;
+        let was_error = matches!(*guard, HubState::Error);
+        *guard = HubState::Ready(current.clone());
+        was_error
+    };
+    ctx.ready.notify_waiters();
+    if recovered_from_error && ctx.tx.receiver_count() > 0 {
+        // Resync clients that subscribed during an earlier Herdr outage.
+        let _ = ctx.tx.send(snapshot_event(&current).format_sse());
     }
     let mut last_sync = Instant::now();
     let mut last_reconnect = Instant::now();
@@ -415,8 +427,12 @@ async fn run_active_monitor(ctx: &MonitorContext, mut current: Overview) {
         }
 
         if reconnect_needed {
+            let was_disconnected = stream.is_none();
             last_reconnect = Instant::now();
             stream = connect_stream(&ctx.herdr, &current).await;
+            if was_disconnected && stream.is_some() {
+                ctx.refresh.notify_one();
+            }
         }
     }
 }
@@ -598,6 +614,24 @@ mod tests {
         let payload: Value = serde_json::from_str(&events[0].data).expect("valid JSON");
         assert_eq!(payload["added"], json!(["w1:p2"]), "added list");
         assert_eq!(payload["removed"], json!([]), "removed list");
+    }
+
+    #[test]
+    fn diff_emits_agent_updated_when_metadata_changes_alongside_subagents() {
+        let mut prev_agent = agent("w1:p1", "subagent_running", "idle");
+        prev_agent.subagents = vec![subagent("child-1", "running", 1, 10, None)];
+
+        let mut next_agent = prev_agent.clone();
+        next_agent.name = "moca".into();
+        next_agent.subagents = vec![subagent("child-1", "running", 2, 15, None)];
+
+        let events = diff_overviews(&overview(vec![prev_agent]), &overview(vec![next_agent]));
+        let names: Vec<&str> = events.iter().map(|e| e.event).collect();
+        assert_eq!(
+            names,
+            vec!["subagent_updated", "agent_updated"],
+            "non-preview metadata changes are not suppressed by subagent_updated"
+        );
     }
 
     #[test]

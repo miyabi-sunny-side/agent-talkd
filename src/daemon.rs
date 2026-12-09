@@ -521,7 +521,10 @@ async fn submit(console: &Console, request: Request<Incoming>) -> HttpResponse {
         .send(&message.pane_id, &message.session_id, &message.body)
         .await
     {
-        Ok(via) => json_response(StatusCode::OK, &json!({"status":"submitted","via":via})),
+        Ok(via) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"submitted","via":via}))
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -554,7 +557,10 @@ async fn keys(console: &Console, request: Request<Incoming>) -> HttpResponse {
         .keys(&keys.pane_id, &keys.session_id, &keys.keys)
         .await
     {
-        Ok(()) => json_response(StatusCode::OK, &json!({"status":"submitted"})),
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"submitted"}))
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -635,7 +641,10 @@ async fn start(console: &Console, request: Request<Incoming>) -> HttpResponse {
         )
         .await
     {
-        Ok(started) => json_response(StatusCode::OK, &started),
+        Ok(started) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &started)
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -665,7 +674,10 @@ async fn close(console: &Console, request: Request<Incoming>) -> HttpResponse {
         .close(&target.pane_id, &target.session_id)
         .await
     {
-        Ok(()) => json_response(StatusCode::OK, &json!({"status":"closed"})),
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"closed"}))
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -688,7 +700,10 @@ async fn close_workspace(console: &Console, request: Request<Incoming>) -> HttpR
         .close_workspace(&target.workspace_id, &target.terminals)
         .await
     {
-        Ok(()) => json_response(StatusCode::OK, &json!({"status":"closed"})),
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"closed"}))
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -700,7 +715,10 @@ async fn rename(console: &Console, request: Request<Incoming>) -> HttpResponse {
     };
     let _guard = console.input.lock().await;
     match console.herdr.rename(&rename).await {
-        Ok(()) => json_response(StatusCode::OK, &json!({"status":"renamed"})),
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"renamed"}))
+        }
         Err(error) => adapter_error(&error),
     }
 }
@@ -734,7 +752,10 @@ async fn input(console: &Console, request: Request<Incoming>) -> HttpResponse {
         .input(&input.pane_id, &input.session_id, &input.text, input.enter)
         .await
     {
-        Ok(()) => json_response(StatusCode::OK, &json!({"status":"submitted"})),
+        Ok(()) => {
+            console.events.notify_changed();
+            json_response(StatusCode::OK, &json!({"status":"submitted"}))
+        }
         Err(error) => adapter_error(&error),
     }
 }

@@ -264,3 +264,97 @@ it("waits until a newly launched agent leaves unknown status before opening it",
   expect(overviewCalls).toBeGreaterThanOrEqual(3);
   expect(window.location.search).toBe("?pane=w1%3Ap9");
 });
+
+it("keeps SSE working status consistent across list, detail, and filter counts without stale fetch overwrite", async () => {
+  type Listener = (event: MessageEvent) => void;
+  const listeners: Record<string, Listener[]> = {};
+  class FakeEventSource {
+    addEventListener(type: string, cb: Listener) {
+      (listeners[type] ??= []).push(cb);
+    }
+    close() {}
+  }
+  vi.stubGlobal("EventSource", FakeEventSource);
+
+  let resolveInitialFetch!: (res: Response) => void;
+  const baseFetch = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/agents") {
+        return await new Promise<Response>((resolve) => {
+          resolveInitialFetch = resolve;
+        });
+      }
+      return baseFetch(path, init);
+    }),
+  );
+
+  render(App);
+  const emit = (type: string, payload: unknown) => {
+    for (const cb of listeners[type] ?? []) {
+      cb({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+  };
+
+  // SSE delivers newer working status while initial /api/agents fetch (with stale idle) is still in flight.
+  emit("snapshot", {
+    agents: [
+      {
+        ...agentA,
+        pane_id: "w1:p1",
+        name: "moca",
+        status: "working",
+        herdr_status: "idle",
+        subagents: [],
+      },
+    ],
+    workspaces: [{ id: "w1", workspace_id: "w1", label: "home-server" }],
+    tabs: [{ id: "w1:t1", workspace_id: "w1", label: "1" }],
+  });
+
+  await screen.findByRole("heading", { name: "moca" });
+  // Now resolve the stale /api/agents response with idle; it must NOT overwrite SSE working.
+  resolveInitialFetch(
+    Response.json({
+      agents: [
+        {
+          ...agentA,
+          pane_id: "w1:p1",
+          name: "moca",
+          status: "idle",
+          herdr_status: "idle",
+          subagents: [],
+        },
+      ],
+      workspaces: [{ id: "w1", workspace_id: "w1", label: "home-server" }],
+      tabs: [{ id: "w1:t1", workspace_id: "w1", label: "1" }],
+    }),
+  );
+
+  await waitFor(() => {
+    expect(screen.getAllByText("実行中").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole("button", { name: /稼働\s*1/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /待機\s*0/ })).toBeTruthy();
+  });
+
+  // Transition to done via SSE agent_status and verify list, detail, and counts follow.
+  emit("agent_status", {
+    pane_id: "w1:p1",
+    status: "done",
+    herdr_status: "done",
+    agent: {
+      ...agentA,
+      pane_id: "w1:p1",
+      name: "moca",
+      status: "done",
+      herdr_status: "done",
+      subagents: [],
+    },
+  });
+
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: /出番\s*1/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /稼働\s*0/ })).toBeTruthy();
+  });
+});

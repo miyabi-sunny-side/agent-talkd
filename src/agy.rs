@@ -3,8 +3,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
-    io::{BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,12 @@ use crate::{
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUBAGENTS: usize = 64;
+const MAX_PARENT_RESOLVE_DEPTH: usize = 4;
+const PARENT_ACTIVE_STALE_SECS: i64 = 15 * 60;
+const CHILD_ACTIVE_STALE_SECS: i64 = 15 * 60;
+const BACKGROUND_TASK_STALE_SECS: i64 = 60 * 60;
+const CHILD_POST_REPLY_GRACE_SECS: i64 = 60;
+const MTIME_FUTURE_SKEW_SECS: i64 = 60;
 const MAX_PREVIEW_CHARS: usize = 160;
 const MAX_PROMPT_CHARS: usize = 400;
 const MAX_SUMMARY_CHARS: usize = 200;
@@ -66,12 +72,19 @@ impl SubagentSummary {
 /// Synthesize true agent status with strict priority:
 /// `blocked` > `subagent_running` > `working` > `done` > `idle` (fallback: raw status).
 #[must_use]
-pub fn synthesize_status(raw_status: &str, has_running_subagent: bool) -> String {
+pub fn synthesize_status(
+    raw_status: &str,
+    has_running_subagent: bool,
+    parent_working: bool,
+) -> String {
     if raw_status == "blocked" {
         return "blocked".to_owned();
     }
     if has_running_subagent {
         return "subagent_running".to_owned();
+    }
+    if parent_working {
+        return "working".to_owned();
     }
     match raw_status {
         "working" => "working".to_owned(),
@@ -258,28 +271,30 @@ pub fn enrich_agent(agent: &mut Agent, home: &Path, now_secs: i64) {
         return;
     }
     let Some(session) = agent.agent_session.as_ref() else {
-        agent.status = synthesize_status(&agent.herdr_status, false);
+        agent.status = synthesize_status(&agent.herdr_status, false, false);
         agent.subagents.clear();
         agent.preview = None;
         return;
     };
-    let Some(parent_path) = resolve_session_transcript(home, session) else {
+    let Some(session_path) = resolve_session_transcript(home, session) else {
         // Transcript does not exist yet or is invalid; keep terminal fallback cleanly.
         agent.conversation = Source::Terminal;
-        agent.status = synthesize_status(&agent.herdr_status, false);
+        agent.status = synthesize_status(&agent.herdr_status, false, false);
         agent.subagents.clear();
         agent.preview = None;
         return;
     };
-    let Some(parent) = parse_parent_transcript(&parent_path) else {
-        agent.status = synthesize_status(&agent.herdr_status, false);
+    let session_id = conversation_id_from_session(session, &session_path);
+    let Some(parent) = resolve_and_parse_parent(home, &session_path, session_id.as_deref()) else {
+        agent.status = synthesize_status(&agent.herdr_status, false, false);
         agent.subagents.clear();
         agent.preview = None;
         return;
     };
     let subagents = build_subagent_summaries(&parent, home, now_secs);
     let has_running = subagents.iter().any(|child| child.status == "running");
-    agent.status = synthesize_status(&agent.herdr_status, has_running);
+    let parent_working = parent_is_working(&parent, now_secs);
+    agent.status = synthesize_status(&agent.herdr_status, has_running, parent_working);
     agent.preview = parent
         .preview
         .or_else(|| fallback_subagent_preview(&subagents));
@@ -297,8 +312,15 @@ pub fn watched_transcript_paths(agent: &Agent, home: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut paths = Vec::new();
-    if let Some(parent_path) = resolve_session_transcript(home, session) {
-        paths.push(parent_path);
+    if let Some(session_path) = resolve_session_transcript(home, session) {
+        let session_id = conversation_id_from_session(session, &session_path);
+        if let Some(parent_path) =
+            resolve_root_parent_path(home, &session_path, session_id.as_deref())
+            && parent_path != session_path
+        {
+            paths.push(parent_path);
+        }
+        paths.push(session_path);
     } else if session.kind == "id" && is_valid_conversation_id(&session.value) {
         // Watch the expected path even before the file appears on disk.
         paths.push(
@@ -389,9 +411,20 @@ struct ParentReply {
     summary: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentTail {
+    Idle,
+    Working { ts: Option<i64> },
+    RunningGeneric { ts: Option<i64> },
+}
+
 struct ParentAnalysis {
     subagents: Vec<InvokedSubagent>,
     replies: HashMap<String, ParentReply>,
+    subagent_errors: HashMap<String, ParentReply>,
+    active_bg_tasks: HashMap<String, Option<i64>>,
+    tail: ParentTail,
+    file_mtime_secs: Option<i64>,
     preview: Option<String>,
 }
 
@@ -399,9 +432,17 @@ struct ChildAnalysis {
     status: String,
     started_at: Option<String>,
     updated_at: Option<String>,
+    updated_secs: Option<i64>,
+    file_mtime_secs: Option<i64>,
+    has_active_bg_task: bool,
+    ended_on_send_message_ack: bool,
     latest_step: Option<u64>,
     latest_tool: Option<String>,
     summary: Option<String>,
+}
+
+struct ReadMeta {
+    file_mtime_secs: Option<i64>,
 }
 
 fn open_regular_readonly(path: &Path) -> Option<File> {
@@ -417,21 +458,88 @@ fn open_regular_readonly(path: &Path) -> Option<File> {
     Some(file)
 }
 
-fn read_bounded_lines(path: &Path, mut on_line: impl FnMut(&str)) -> bool {
-    let Some(file) = open_regular_readonly(path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
-    let mut buf = Vec::new();
+fn discard_until_newline<R: BufRead>(reader: &mut R) -> bool {
     loop {
-        buf.clear();
-        let Ok(read) = reader.read_until(b'\n', &mut buf) else {
-            break;
+        let Ok(available) = reader.fill_buf() else {
+            return false;
         };
-        if read == 0 {
-            break;
+        if available.is_empty() {
+            return true;
         }
-        if buf.len() > MAX_LINE_BYTES {
+        if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+            reader.consume(pos + 1);
+            return true;
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+/// Read one line up to `max_line_bytes`, draining any excess bytes through `\n`
+/// so oversized lines never cause unbounded allocations or break later lines.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> Option<bool> {
+    buf.clear();
+    let mut read_any = false;
+    let mut oversized = false;
+    loop {
+        let Ok(available) = reader.fill_buf() else {
+            return None;
+        };
+        if available.is_empty() {
+            return if read_any { Some(!oversized) } else { None };
+        }
+        read_any = true;
+        let (chunk, found_newline) =
+            if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+                (&available[..=pos], true)
+            } else {
+                (available, false)
+            };
+        let consume_len = chunk.len();
+        if !oversized {
+            if buf.len().saturating_add(consume_len) > max_line_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consume_len);
+        if found_newline {
+            return Some(!oversized);
+        }
+    }
+}
+
+fn read_bounded_lines(path: &Path, on_line: impl FnMut(&str)) -> Option<ReadMeta> {
+    read_bounded_lines_with_limits(path, MAX_TRANSCRIPT_BYTES, MAX_LINE_BYTES, on_line)
+}
+
+fn read_bounded_lines_with_limits(
+    path: &Path,
+    max_bytes: u64,
+    max_line_bytes: usize,
+    mut on_line: impl FnMut(&str),
+) -> Option<ReadMeta> {
+    let mut file = open_regular_readonly(path)?;
+    let metadata = file.metadata().ok()?;
+    let file_len = metadata.len();
+    let file_mtime_secs = Some(metadata.mtime());
+    let truncated_head = file_len > max_bytes;
+    if truncated_head {
+        file.seek(SeekFrom::Start(file_len - max_bytes)).ok()?;
+    }
+    let mut reader = BufReader::new(file);
+    if truncated_head && !discard_until_newline(&mut reader) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(within_limit) = read_bounded_line(&mut reader, &mut buf, max_line_bytes) {
+        if !within_limit {
             continue;
         }
         if let Ok(line) = std::str::from_utf8(&buf) {
@@ -441,95 +549,409 @@ fn read_bounded_lines(path: &Path, mut on_line: impl FnMut(&str)) -> bool {
             }
         }
     }
-    true
+    Some(ReadMeta { file_mtime_secs })
 }
 
-fn parse_parent_transcript(path: &Path) -> Option<ParentAnalysis> {
-    let mut pending: VecDeque<PendingInvoke> = VecDeque::new();
-    let mut subagents: Vec<InvokedSubagent> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut replies: HashMap<String, ParentReply> = HashMap::new();
-    let mut preview: Option<String> = None;
+fn read_first_line(path: &Path) -> Option<String> {
+    let file = open_regular_readonly(path)?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    while let Some(within_limit) = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES) {
+        if !within_limit {
+            return None;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
 
-    let ok = read_bounded_lines(path, |line| {
-        // Skip heavy GENERIC tool outputs unless they report a newly created subagent.
-        if is_generic_line(line) && !line.contains("conversationId") {
+fn conversation_id_from_session(session: &AgentSession, path: &Path) -> Option<String> {
+    if session.kind == "id" && is_valid_conversation_id(&session.value) {
+        return Some(session.value.clone());
+    }
+    // Expected layout: <brain>/<conversation_id>/.system_generated/logs/transcript.jsonl
+    let conv_dir = path.parent()?.parent()?.parent()?;
+    let id = conv_dir.file_name()?.to_str()?;
+    is_valid_conversation_id(id).then(|| id.to_owned())
+}
+
+fn parent_sender_from_child_header(path: &Path) -> Option<String> {
+    let first_line = read_first_line(path)?;
+    let entry = serde_json::from_str::<RawEntry>(&first_line).ok()?;
+    if entry.step_number() != Some(0) || entry.kind != "SYSTEM_MESSAGE" {
+        return None;
+    }
+    let content = entry.content.as_deref()?;
+    let (sender, _, _) = parse_system_message_raw(content)?;
+    (sender != "system" && is_valid_conversation_id(&sender)).then_some(sender)
+}
+
+fn resolve_parent_chain(
+    home: &Path,
+    session_path: &Path,
+    session_id: Option<&str>,
+) -> Option<(PathBuf, ParentAnalysis)> {
+    let mut cur_path = session_path.to_path_buf();
+    let mut cur_id = session_id.map(str::to_owned);
+    let mut visited: HashSet<String> = cur_id.iter().cloned().collect();
+    let mut resolved: Option<(PathBuf, ParentAnalysis)> = None;
+
+    for _ in 0..MAX_PARENT_RESOLVE_DEPTH {
+        let Some(child_id) = cur_id.as_deref() else {
+            break;
+        };
+        let Some(parent_id) = parent_sender_from_child_header(&cur_path) else {
+            break;
+        };
+        if !visited.insert(parent_id.clone()) {
+            break;
+        }
+        let Some(parent_path) = transcript_path_for_id(home, &parent_id) else {
+            break;
+        };
+        let Some(parent) = parse_parent_transcript(&parent_path, Some(&parent_id)) else {
+            break;
+        };
+        if !parent
+            .subagents
+            .iter()
+            .any(|sub| sub.conversation_id == child_id)
+        {
+            break;
+        }
+        cur_path.clone_from(&parent_path);
+        cur_id = Some(parent_id);
+        resolved = Some((parent_path, parent));
+    }
+    resolved
+}
+
+fn resolve_and_parse_parent(
+    home: &Path,
+    session_path: &Path,
+    session_id: Option<&str>,
+) -> Option<ParentAnalysis> {
+    resolve_parent_chain(home, session_path, session_id)
+        .map(|(_, parent)| parent)
+        .or_else(|| parse_parent_transcript(session_path, session_id))
+}
+
+fn resolve_root_parent_path(
+    home: &Path,
+    session_path: &Path,
+    session_id: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_parent_chain(home, session_path, session_id).map(|(path, _)| path)
+}
+
+fn is_recent(
+    entry_secs: Option<i64>,
+    file_mtime_secs: Option<i64>,
+    now_secs: i64,
+    max_age_secs: i64,
+) -> bool {
+    let effective_mtime =
+        file_mtime_secs.filter(|&mtime| mtime <= now_secs.saturating_add(MTIME_FUTURE_SKEW_SECS));
+    let activity = match (entry_secs, effective_mtime) {
+        (Some(ts), Some(mtime)) => Some(ts.max(mtime)),
+        (Some(ts), None) => Some(ts),
+        (None, Some(mtime)) => Some(mtime),
+        (None, None) => None,
+    };
+    activity.is_some_and(|ts| now_secs.saturating_sub(ts) <= max_age_secs)
+}
+
+fn parent_is_working(parent: &ParentAnalysis, now_secs: i64) -> bool {
+    if parent.active_bg_tasks.values().any(|ts| {
+        is_recent(
+            *ts,
+            parent.file_mtime_secs,
+            now_secs,
+            BACKGROUND_TASK_STALE_SECS,
+        )
+    }) {
+        return true;
+    }
+    match parent.tail {
+        ParentTail::Idle => false,
+        ParentTail::Working { ts } => is_recent(
+            ts,
+            parent.file_mtime_secs,
+            now_secs,
+            PARENT_ACTIVE_STALE_SECS,
+        ),
+        ParentTail::RunningGeneric { ts } => is_recent(
+            ts,
+            parent.file_mtime_secs,
+            now_secs,
+            BACKGROUND_TASK_STALE_SECS,
+        ),
+    }
+}
+
+fn parse_parent_transcript(path: &Path, self_id: Option<&str>) -> Option<ParentAnalysis> {
+    parse_parent_transcript_with_limits(path, self_id, MAX_TRANSCRIPT_BYTES, MAX_LINE_BYTES)
+}
+
+struct ParentScanState {
+    pending: VecDeque<PendingInvoke>,
+    daemon_descriptions: Vec<String>,
+    has_non_daemon_bg_call: bool,
+    subagents: Vec<InvokedSubagent>,
+    seen_ids: HashSet<String>,
+    replies: HashMap<String, ParentReply>,
+    subagent_errors: HashMap<String, ParentReply>,
+    active_bg_tasks: HashMap<String, Option<i64>>,
+    preview: Option<String>,
+    last_raw_line: Option<String>,
+    last_planner_was_finish: bool,
+    saw_planner: bool,
+}
+
+fn parse_parent_transcript_with_limits(
+    path: &Path,
+    self_id: Option<&str>,
+    max_bytes: u64,
+    max_line_bytes: usize,
+) -> Option<ParentAnalysis> {
+    let mut state = ParentScanState {
+        pending: VecDeque::new(),
+        daemon_descriptions: Vec::new(),
+        has_non_daemon_bg_call: false,
+        subagents: Vec::new(),
+        seen_ids: HashSet::new(),
+        replies: HashMap::new(),
+        subagent_errors: HashMap::new(),
+        active_bg_tasks: HashMap::new(),
+        preview: None,
+        last_raw_line: None,
+        last_planner_was_finish: false,
+        saw_planner: false,
+    };
+
+    let meta = read_bounded_lines_with_limits(path, max_bytes, max_line_bytes, |line| {
+        state.last_raw_line = Some(line.to_owned());
+        if is_generic_line(line) && !is_interesting_parent_generic(line) {
             return;
         }
         let Ok(entry) = serde_json::from_str::<RawEntry>(line) else {
             return;
         };
-        match entry.kind.as_str() {
-            "USER_INPUT" => {
-                pending.clear();
-                if preview.is_none()
-                    && let Some(content) = entry.content.as_deref()
-                {
-                    let cleaned = strip_user_request_tags(content);
-                    preview = first_line_preview(&cleaned, MAX_PREVIEW_CHARS);
-                }
-            }
-            "PLANNER_RESPONSE" => {
-                pending.clear();
-                handle_parent_planner_response(&entry, &mut pending, &mut subagents, &mut preview);
-            }
-            "GENERIC" => {
-                if let Some(content) = entry.content.as_deref()
-                    && let Some(conv_id) = extract_subagent_conversation_id(content)
-                {
-                    let meta = pending.pop_front();
-                    if seen_ids.insert(conv_id.clone()) {
-                        subagents.push(InvokedSubagent {
-                            conversation_id: conv_id,
-                            role: meta.as_ref().map_or_else(String::new, |m| m.role.clone()),
-                            prompt: meta.as_ref().map_or_else(String::new, |m| m.prompt.clone()),
-                            started_at: meta.and_then(|m| m.started_at).or(entry.created_at),
-                            killed: false,
-                        });
-                    }
-                }
-            }
-            "SYSTEM_MESSAGE" => {
-                if let Some(content) = entry.content.as_deref()
-                    && let Some((sender, ts, body)) = parse_system_message(content)
-                    && let Some(summary) = first_line_preview(&body, MAX_SUMMARY_CHARS)
-                {
-                    replies.insert(
-                        sender,
-                        ParentReply {
-                            timestamp: ts.or(entry.created_at),
-                            summary,
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
-    });
-    if !ok {
-        return None;
-    }
+        process_parent_entry(&entry, self_id, &mut state);
+    })?;
+
+    let tail = classify_parent_tail(
+        state.last_raw_line.as_deref(),
+        state.last_planner_was_finish,
+    );
     Some(ParentAnalysis {
-        subagents,
-        replies,
-        preview,
+        subagents: state.subagents,
+        replies: state.replies,
+        subagent_errors: state.subagent_errors,
+        active_bg_tasks: state.active_bg_tasks,
+        tail,
+        file_mtime_secs: meta.file_mtime_secs,
+        preview: state.preview,
     })
 }
 
-fn handle_parent_planner_response(
-    entry: &RawEntry,
-    pending: &mut VecDeque<PendingInvoke>,
-    subagents: &mut [InvokedSubagent],
-    preview: &mut Option<String>,
-) {
+fn is_interesting_parent_generic(line: &str) -> bool {
+    line.contains("Created the following subagent:")
+        || line.contains("Tool is running as a background task with task id:")
+        || line.contains("\"status\":\"RUNNING\"")
+        || line.contains("\"status\": \"RUNNING\"")
+        || line.contains(" cancelled.")
+        || line.contains(" canceled.")
+}
+
+fn process_parent_entry(entry: &RawEntry, self_id: Option<&str>, state: &mut ParentScanState) {
+    match entry.kind.as_str() {
+        "USER_INPUT" => {
+            state.pending.clear();
+            state.daemon_descriptions.clear();
+            state.has_non_daemon_bg_call = false;
+            state.last_planner_was_finish = false;
+            if state.preview.is_none()
+                && let Some(content) = entry.content.as_deref()
+            {
+                let cleaned = strip_user_request_tags(content);
+                state.preview = first_line_preview(&cleaned, MAX_PREVIEW_CHARS);
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            state.pending.clear();
+            state.daemon_descriptions.clear();
+            state.has_non_daemon_bg_call = false;
+            state.saw_planner = true;
+            state.last_planner_was_finish =
+                entry.tool_calls.iter().any(|call| call.name == "finish");
+            handle_parent_planner_response(entry, state);
+        }
+        "GENERIC" => {
+            handle_parent_generic(entry, self_id, state);
+        }
+        "SYSTEM_MESSAGE" => {
+            state.last_planner_was_finish = false;
+            handle_parent_system_message(entry, state);
+        }
+        "CHECKPOINT" => {
+            state.last_planner_was_finish = false;
+        }
+        _ => {}
+    }
+}
+
+fn handle_parent_generic(entry: &RawEntry, self_id: Option<&str>, state: &mut ParentScanState) {
+    let Some(content) = entry.content.as_deref() else {
+        return;
+    };
+    if let Some(conv_id) = extract_subagent_conversation_id(content)
+        && self_id.is_none_or(|pid| pid != conv_id)
+        && (!state.saw_planner || !state.pending.is_empty())
+    {
+        let meta = state.pending.pop_front();
+        if state.seen_ids.insert(conv_id.clone()) {
+            state.subagents.push(InvokedSubagent {
+                conversation_id: conv_id,
+                role: meta.as_ref().map_or_else(String::new, |m| m.role.clone()),
+                prompt: meta.as_ref().map_or_else(String::new, |m| m.prompt.clone()),
+                started_at: meta
+                    .and_then(|m| m.started_at)
+                    .or_else(|| entry.created_at.clone()),
+                killed: false,
+            });
+        }
+    }
+    if entry.status.as_deref() == Some("RUNNING")
+        && let Some(task_id) = extract_background_task_id(content)
+    {
+        let is_daemon = !state.daemon_descriptions.is_empty()
+            && (!state.has_non_daemon_bg_call
+                || state
+                    .daemon_descriptions
+                    .iter()
+                    .any(|desc| !desc.is_empty() && content.contains(desc.as_str())));
+        if !is_daemon {
+            let ts = entry
+                .created_at
+                .as_deref()
+                .and_then(parse_rfc3339_epoch_secs);
+            state.active_bg_tasks.insert(task_id, ts);
+        }
+    }
+    if let Some(task_id) = extract_canceled_task_id(content) {
+        state.active_bg_tasks.remove(&task_id);
+    }
+}
+
+fn handle_parent_system_message(entry: &RawEntry, state: &mut ParentScanState) {
+    let Some(content) = entry.content.as_deref() else {
+        return;
+    };
+    let Some((sender, ts, body)) = parse_system_message_raw(content) else {
+        return;
+    };
+    let effective_ts = ts.or_else(|| entry.created_at.clone());
+    if sender == "system" {
+        if let Some(sub_id) = extract_system_subagent_error(&body)
+            && let Some(summary) = first_line_preview(&body, MAX_SUMMARY_CHARS)
+        {
+            state.subagent_errors.insert(
+                sub_id,
+                ParentReply {
+                    timestamp: effective_ts,
+                    summary,
+                },
+            );
+        }
+        return;
+    }
+    if sender.contains('/') {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            state.active_bg_tasks.entry(sender)
+        {
+            if body.contains("is still running") {
+                let updated_secs = effective_ts.as_deref().and_then(parse_rfc3339_epoch_secs);
+                entry.insert(updated_secs);
+            } else {
+                entry.remove();
+            }
+        }
+        return;
+    }
+    if is_valid_conversation_id(&sender)
+        && let Some(summary) = first_line_preview(&body, MAX_SUMMARY_CHARS)
+    {
+        state.replies.insert(
+            sender,
+            ParentReply {
+                timestamp: effective_ts,
+                summary,
+            },
+        );
+    }
+}
+
+fn classify_parent_tail(last_raw_line: Option<&str>, last_planner_was_finish: bool) -> ParentTail {
+    let Some(line) = last_raw_line else {
+        return ParentTail::Idle;
+    };
+    let Ok(entry) = serde_json::from_str::<RawEntry>(line) else {
+        return ParentTail::Idle;
+    };
+    let ts = entry
+        .created_at
+        .as_deref()
+        .and_then(parse_rfc3339_epoch_secs);
+    match entry.kind.as_str() {
+        "PLANNER_RESPONSE" => match entry.status.as_deref() {
+            Some("RUNNING") => ParentTail::Working { ts },
+            Some("CANCELED" | "ERROR") => ParentTail::Idle,
+            _ if entry.tool_calls.is_empty() => ParentTail::Idle,
+            _ if entry
+                .tool_calls
+                .iter()
+                .all(|call| call.name == "ask_question") =>
+            {
+                ParentTail::Idle
+            }
+            _ => ParentTail::Working { ts },
+        },
+        "GENERIC" => {
+            if entry.status.as_deref() == Some("RUNNING") {
+                ParentTail::RunningGeneric { ts }
+            } else if entry.status.as_deref() == Some("CANCELED")
+                || last_planner_was_finish
+                || entry
+                    .content
+                    .as_deref()
+                    .is_some_and(is_finish_generic_content)
+            {
+                ParentTail::Idle
+            } else {
+                ParentTail::Working { ts }
+            }
+        }
+        "USER_INPUT" | "SYSTEM_MESSAGE" => ParentTail::Working { ts },
+        // CHECKPOINT (e.g. /compact completion) and unknown entries are idle.
+        _ => ParentTail::Idle,
+    }
+}
+
+fn handle_parent_planner_response(entry: &RawEntry, state: &mut ParentScanState) {
     if let Some(content) = entry.content.as_deref()
         && let Some(line) = first_line_preview(content, MAX_PREVIEW_CHARS)
     {
-        *preview = Some(line);
-    } else if !entry.tool_calls.is_empty() && preview.is_none() {
+        state.preview = Some(line);
+    } else if !entry.tool_calls.is_empty() && state.preview.is_none() {
         let summaries = summarize_raw_tool_calls(&entry.tool_calls);
         if !summaries.is_empty() {
-            *preview = Some(truncate_chars(
+            state.preview = Some(truncate_chars(
                 &format_tool_calls_text(&summaries),
                 MAX_PREVIEW_CHARS,
             ));
@@ -544,18 +966,40 @@ fn handle_parent_planner_response(
                 let prompt = unquote_agy_arg(&call.args["Prompt"])
                     .map(|p| collapse_preview(&p, MAX_PROMPT_CHARS))
                     .unwrap_or_default();
-                pending.push_back(PendingInvoke {
+                state.pending.push_back(PendingInvoke {
                     role: collapse_preview(&role, 80),
                     prompt,
                     started_at: entry.created_at.clone(),
                 });
             }
             "manage_subagents" => {
-                apply_manage_subagents(&call.args, subagents);
+                apply_manage_subagents(&call.args, &mut state.subagents);
+            }
+            "run_command" | "schedule" => {
+                if is_daemon_arg(&call.args["IsDaemon"]) {
+                    let desc = unquote_agy_arg(&call.args["CommandLine"])
+                        .or_else(|| unquote_agy_arg(&call.args["Prompt"]))
+                        .unwrap_or_default();
+                    state.daemon_descriptions.push(desc);
+                } else {
+                    state.has_non_daemon_bg_call = true;
+                }
+            }
+            "manage_task" => {
+                if unquote_agy_arg(&call.args["Action"]).as_deref() == Some("kill")
+                    && let Some(task_id) = unquote_agy_arg(&call.args["TaskId"])
+                {
+                    state.active_bg_tasks.remove(&task_id);
+                }
             }
             _ => {}
         }
     }
+}
+
+fn is_daemon_arg(value: &Value) -> bool {
+    value.as_bool() == Some(true)
+        || unquote_agy_arg(value).is_some_and(|s| s.eq_ignore_ascii_case("true"))
 }
 
 fn apply_manage_subagents(args: &Value, subagents: &mut [InvokedSubagent]) {
@@ -607,7 +1051,14 @@ fn build_subagent_summaries(
             let child = transcript_path_for_id(home, &invoked.conversation_id)
                 .and_then(|path| analyze_child_transcript(&path));
             let parent_reply = parent.replies.get(&invoked.conversation_id);
-            combine_subagent(invoked, child.as_ref(), parent_reply, now_secs)
+            let subagent_error = parent.subagent_errors.get(&invoked.conversation_id);
+            combine_subagent(
+                invoked,
+                child.as_ref(),
+                parent_reply,
+                subagent_error,
+                now_secs,
+            )
         })
         .collect();
     if results.len() > MAX_SUBAGENTS {
@@ -634,23 +1085,30 @@ fn combine_subagent(
     invoked: &InvokedSubagent,
     child: Option<&ChildAnalysis>,
     parent_reply: Option<&ParentReply>,
+    subagent_error: Option<&ParentReply>,
     now_secs: i64,
 ) -> SubagentSummary {
-    let status = if invoked.killed {
-        "done".to_owned()
-    } else if let Some(child) = child {
-        child.status.clone()
-    } else if parent_reply.is_some() {
-        "done".to_owned()
-    } else {
-        "running".to_owned()
-    };
+    let error_applies = subagent_error.is_some_and(|err| {
+        let err_ts = err.timestamp.as_deref().and_then(parse_rfc3339_epoch_secs);
+        let child_ts = child.and_then(|c| c.updated_secs);
+        match (err_ts, child_ts) {
+            (Some(e), Some(c)) => c <= e,
+            _ => true,
+        }
+    });
+    let status = resolve_child_status(invoked, child, parent_reply, error_applies, now_secs);
     let started_at = invoked
         .started_at
         .clone()
         .or_else(|| child.and_then(|c| c.started_at.clone()));
     let updated_at = child
         .and_then(|c| c.updated_at.clone())
+        .or_else(|| {
+            error_applies
+                .then_some(subagent_error)
+                .flatten()
+                .and_then(|e| e.timestamp.clone())
+        })
         .or_else(|| parent_reply.and_then(|r| r.timestamp.clone()))
         .or_else(|| started_at.clone());
     let elapsed_secs = compute_elapsed_secs(
@@ -661,6 +1119,10 @@ fn combine_subagent(
     );
     let summary = if status == "running" {
         None
+    } else if error_applies {
+        subagent_error
+            .map(|e| e.summary.clone())
+            .or_else(|| child.and_then(|c| c.summary.clone()))
     } else {
         child
             .and_then(|c| c.summary.clone())
@@ -680,6 +1142,66 @@ fn combine_subagent(
     }
 }
 
+fn resolve_child_status(
+    invoked: &InvokedSubagent,
+    child: Option<&ChildAnalysis>,
+    parent_reply: Option<&ParentReply>,
+    error_applies: bool,
+    now_secs: i64,
+) -> String {
+    if invoked.killed {
+        return "done".to_owned();
+    }
+    if error_applies {
+        return "error".to_owned();
+    }
+    let Some(child) = child else {
+        if parent_reply.is_some() {
+            return "done".to_owned();
+        }
+        let started_secs = invoked
+            .started_at
+            .as_deref()
+            .and_then(parse_rfc3339_epoch_secs);
+        return if is_recent(started_secs, None, now_secs, CHILD_ACTIVE_STALE_SECS) {
+            "running".to_owned()
+        } else {
+            "error".to_owned()
+        };
+    };
+    if child.status != "running" {
+        return child.status.clone();
+    }
+    if let Some(reply) = parent_reply {
+        let reply_secs = reply
+            .timestamp
+            .as_deref()
+            .and_then(parse_rfc3339_epoch_secs);
+        let no_post_reply_progress = match (child.updated_secs, reply_secs) {
+            (Some(c), Some(r)) => c <= r,
+            _ => child.ended_on_send_message_ack,
+        };
+        let grace_elapsed =
+            reply_secs.is_some_and(|r| now_secs.saturating_sub(r) > CHILD_POST_REPLY_GRACE_SECS);
+        if no_post_reply_progress && (child.ended_on_send_message_ack || grace_elapsed) {
+            return "done".to_owned();
+        }
+    }
+    let max_age = if child.has_active_bg_task {
+        BACKGROUND_TASK_STALE_SECS
+    } else {
+        CHILD_ACTIVE_STALE_SECS
+    };
+    if !is_recent(child.updated_secs, child.file_mtime_secs, now_secs, max_age) {
+        return if parent_reply.is_some() {
+            "done".to_owned()
+        } else {
+            "error".to_owned()
+        };
+    }
+    "running".to_owned()
+}
+
 fn compute_elapsed_secs(
     started_at: Option<&str>,
     updated_at: Option<&str>,
@@ -697,96 +1219,203 @@ fn compute_elapsed_secs(
     u64::try_from(end.saturating_sub(start).max(0)).ok()
 }
 
-fn analyze_child_transcript(path: &Path) -> Option<ChildAnalysis> {
-    let mut started_at: Option<String> = None;
-    let mut last_step_line: Option<String> = None;
-    let mut latest_step: Option<u64> = None;
-    let mut updated_at: Option<String> = None;
-    let mut latest_tool: Option<String> = None;
-    let mut send_message_summary: Option<String> = None;
-    let mut last_planner_content: Option<String> = None;
-    let mut entry_count: u64 = 0;
+struct ChildScanState {
+    started_at: Option<String>,
+    last_step_line: Option<String>,
+    latest_step: Option<u64>,
+    updated_at: Option<String>,
+    latest_tool: Option<String>,
+    send_message_summary: Option<String>,
+    last_planner_content: Option<String>,
+    entry_count: u64,
+    last_planner_was_finish: bool,
+    last_planner_had_send_message: bool,
+    active_bg_tasks: HashSet<String>,
+}
 
-    let ok = read_bounded_lines(path, |line| {
+fn process_child_entry(entry: &RawEntry, state: &mut ChildScanState) {
+    if state.started_at.is_none() {
+        state.started_at.clone_from(&entry.created_at);
+    }
+    if let Some(step) = entry.step_number() {
+        state.latest_step = Some(step);
+    }
+    if entry.created_at.is_some() {
+        state.updated_at.clone_from(&entry.created_at);
+    }
+    match entry.kind.as_str() {
+        "PLANNER_RESPONSE" => {
+            state.last_planner_was_finish =
+                entry.tool_calls.iter().any(|call| call.name == "finish");
+            state.last_planner_had_send_message = entry
+                .tool_calls
+                .iter()
+                .any(|call| call.name == "send_message");
+            if let Some(content) = entry.content.as_deref()
+                && let Some(summary) = first_line_preview(content, MAX_SUMMARY_CHARS)
+            {
+                state.last_planner_content = Some(summary);
+            }
+            for call in &entry.tool_calls {
+                let summarized = summarize_tool_call(&call.name, &call.args);
+                state.latest_tool = Some(format_single_tool(&summarized));
+                if call.name == "send_message"
+                    && let Some(msg) = unquote_agy_arg(&call.args["Message"])
+                    && let Some(summary) = first_line_preview(&msg, MAX_SUMMARY_CHARS)
+                {
+                    state.send_message_summary = Some(summary);
+                } else if call.name == "manage_task"
+                    && unquote_agy_arg(&call.args["Action"]).as_deref() == Some("kill")
+                    && let Some(task_id) = unquote_agy_arg(&call.args["TaskId"])
+                {
+                    state.active_bg_tasks.remove(&task_id);
+                }
+            }
+        }
+        "GENERIC" => {
+            if let Some(content) = entry.content.as_deref() {
+                if entry.status.as_deref() == Some("RUNNING")
+                    && let Some(task_id) = extract_background_task_id(content)
+                {
+                    state.active_bg_tasks.insert(task_id);
+                }
+                if let Some(task_id) = extract_canceled_task_id(content) {
+                    state.active_bg_tasks.remove(&task_id);
+                }
+            }
+        }
+        "SYSTEM_MESSAGE" => {
+            state.last_planner_was_finish = false;
+            state.last_planner_had_send_message = false;
+            if let Some(content) = entry.content.as_deref()
+                && let Some((sender, _, body)) = parse_system_message_raw(content)
+                && sender.contains('/')
+                && !body.contains("is still running")
+            {
+                state.active_bg_tasks.remove(&sender);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn analyze_child_transcript(path: &Path) -> Option<ChildAnalysis> {
+    let mut state = ChildScanState {
+        started_at: None,
+        last_step_line: None,
+        latest_step: None,
+        updated_at: None,
+        latest_tool: None,
+        send_message_summary: None,
+        last_planner_content: None,
+        entry_count: 0,
+        last_planner_was_finish: false,
+        last_planner_had_send_message: false,
+        active_bg_tasks: HashSet::new(),
+    };
+
+    let meta = read_bounded_lines(path, |line| {
         if is_checkpoint_line(line) {
             return;
         }
-        entry_count += 1;
+        state.entry_count += 1;
         // Always remember the final non-checkpoint raw line for exact tail status.
-        last_step_line = Some(line.to_owned());
-        if is_generic_line(line) {
+        state.last_step_line = Some(line.to_owned());
+        if is_generic_line(line) && !is_interesting_child_generic(line) {
             return;
         }
         let Ok(entry) = serde_json::from_str::<RawEntry>(line) else {
             return;
         };
-        if started_at.is_none() {
-            started_at.clone_from(&entry.created_at);
-        }
-        if let Some(step) = entry.step_number() {
-            latest_step = Some(step);
-        }
-        if entry.created_at.is_some() {
-            updated_at.clone_from(&entry.created_at);
-        }
-        if entry.kind == "PLANNER_RESPONSE" {
-            if let Some(content) = entry.content.as_deref()
-                && let Some(summary) = first_line_preview(content, MAX_SUMMARY_CHARS)
-            {
-                last_planner_content = Some(summary);
-            }
-            for call in &entry.tool_calls {
-                let summarized = summarize_tool_call(&call.name, &call.args);
-                latest_tool = Some(format_single_tool(&summarized));
-                if call.name == "send_message"
-                    && let Some(msg) = unquote_agy_arg(&call.args["Message"])
-                    && let Some(summary) = first_line_preview(&msg, MAX_SUMMARY_CHARS)
-                {
-                    send_message_summary = Some(summary);
-                }
-            }
-        }
-    });
-    if !ok || entry_count == 0 {
+        process_child_entry(&entry, &mut state);
+    })?;
+    if state.entry_count == 0 {
         return None;
     }
 
-    let tail = last_step_line
+    let tail = state
+        .last_step_line
         .as_deref()
         .and_then(|line| serde_json::from_str::<RawEntry>(line).ok());
     if let Some(tail_entry) = &tail {
         if let Some(step) = tail_entry.step_number() {
-            latest_step = Some(step);
+            state.latest_step = Some(step);
         }
         if tail_entry.created_at.is_some() {
-            updated_at.clone_from(&tail_entry.created_at);
+            state.updated_at.clone_from(&tail_entry.created_at);
         }
-        if started_at.is_none() {
-            started_at.clone_from(&tail_entry.created_at);
+        if state.started_at.is_none() {
+            state.started_at.clone_from(&tail_entry.created_at);
         }
     }
 
-    let status = match tail.as_ref() {
-        Some(entry) if entry.kind == "PLANNER_RESPONSE" && entry.tool_calls.is_empty() => {
-            match entry.status.as_deref() {
-                Some("RUNNING") => "running",
-                Some("ERROR") => "error",
-                _ => "done",
-            }
-        }
-        _ => "running",
-    }
-    .to_owned();
-
-    let summary = send_message_summary.or(last_planner_content);
+    let status =
+        classify_child_tail_status(tail.as_ref(), state.last_planner_was_finish).to_owned();
+    let ended_on_send_message_ack = state.last_planner_had_send_message
+        && tail.as_ref().is_some_and(|entry| entry.kind == "GENERIC");
+    let updated_secs = state
+        .updated_at
+        .as_deref()
+        .and_then(parse_rfc3339_epoch_secs);
+    let summary = state.send_message_summary.or(state.last_planner_content);
     Some(ChildAnalysis {
         status,
-        started_at,
-        updated_at,
-        latest_step: latest_step.or(Some(entry_count.saturating_sub(1))),
-        latest_tool,
+        started_at: state.started_at,
+        updated_at: state.updated_at,
+        updated_secs,
+        file_mtime_secs: meta.file_mtime_secs,
+        has_active_bg_task: !state.active_bg_tasks.is_empty(),
+        ended_on_send_message_ack,
+        latest_step: state
+            .latest_step
+            .or(Some(state.entry_count.saturating_sub(1))),
+        latest_tool: state.latest_tool,
         summary,
     })
+}
+
+fn is_interesting_child_generic(line: &str) -> bool {
+    line.contains("Tool is running as a background task with task id:")
+        || line.contains("\"status\":\"RUNNING\"")
+        || line.contains("\"status\": \"RUNNING\"")
+        || line.contains(" cancelled.")
+        || line.contains(" canceled.")
+}
+
+fn classify_child_tail_status(
+    tail: Option<&RawEntry>,
+    last_planner_was_finish: bool,
+) -> &'static str {
+    let Some(entry) = tail else {
+        return "running";
+    };
+    match entry.kind.as_str() {
+        "PLANNER_RESPONSE" => match entry.status.as_deref() {
+            Some("RUNNING") => "running",
+            Some("ERROR") => "error",
+            Some("CANCELED") => "done",
+            _ if entry.tool_calls.is_empty() => "done",
+            _ => "running",
+        },
+        "GENERIC" => {
+            if entry.status.as_deref() == Some("CANCELED")
+                || last_planner_was_finish
+                || entry
+                    .content
+                    .as_deref()
+                    .is_some_and(is_finish_generic_content)
+            {
+                "done"
+            } else {
+                "running"
+            }
+        }
+        _ => match entry.status.as_deref() {
+            Some("ERROR") => "error",
+            Some("CANCELED") => "done",
+            _ => "running",
+        },
+    }
 }
 
 fn fallback_subagent_preview(subagents: &[SubagentSummary]) -> Option<String> {
@@ -811,19 +1440,85 @@ fn is_checkpoint_line(line: &str) -> bool {
     line.contains("\"type\":\"CHECKPOINT\"") || line.contains("\"type\": \"CHECKPOINT\"")
 }
 
+fn strip_generic_headers(content: &str) -> &str {
+    let mut rest = content.trim_start_matches(['\r', '\n']);
+    while let Some(line_end) = rest.find('\n') {
+        let line = rest[..line_end].trim_end_matches('\r');
+        if line.starts_with("Created At: ") || line.starts_with("Completed At: ") {
+            rest = &rest[line_end + 1..];
+        } else {
+            break;
+        }
+    }
+    rest.trim_start_matches(['\r', '\n'])
+}
+
+fn is_finish_generic_content(content: &str) -> bool {
+    strip_generic_headers(content).starts_with("Task is complete.")
+}
+
 fn extract_subagent_conversation_id(content: &str) -> Option<String> {
-    let search_from = content
-        .find("Created the following subagent:")
-        .map_or(content, |pos| &content[pos..]);
-    let brace = search_from.find('{')?;
-    let mut deserializer =
-        serde_json::Deserializer::from_str(&search_from[brace..]).into_iter::<Value>();
+    let body = strip_generic_headers(content);
+    let after_marker = body.strip_prefix("Created the following subagent:")?;
+    let json_part = after_marker.trim_start();
+    if !json_part.starts_with('{') {
+        return None;
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(json_part).into_iter::<Value>();
     let obj = deserializer.next()?.ok()?;
     let id = obj["conversationId"].as_str()?;
     is_valid_conversation_id(id).then(|| id.to_owned())
 }
 
-fn parse_system_message(content: &str) -> Option<(String, Option<String>, String)> {
+fn is_valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 192
+        && id.contains('/')
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'/'
+        })
+}
+
+fn extract_background_task_id(content: &str) -> Option<String> {
+    let body = strip_generic_headers(content);
+    let rest = body.strip_prefix("Tool is running as a background task with task id:")?;
+    let line = rest.lines().next()?.trim();
+    is_valid_task_id(line).then(|| line.to_owned())
+}
+
+fn extract_canceled_task_id(content: &str) -> Option<String> {
+    let body = strip_generic_headers(content);
+    let rest = body.strip_prefix("Task \"")?;
+    let end = rest.find('"')?;
+    let task_id = &rest[..end];
+    let tail = &rest[end + 1..];
+    ((tail.starts_with(" cancelled.") || tail.starts_with(" canceled."))
+        && is_valid_task_id(task_id))
+    .then(|| task_id.to_owned())
+}
+
+fn extract_system_subagent_error(body: &str) -> Option<String> {
+    if !body.contains("subagent") {
+        return None;
+    }
+    let indicates_stop = body.contains("encountered an error")
+        || body.contains("stopped")
+        || body.contains("failed")
+        || body.contains("terminated")
+        || body.contains("killed")
+        || body.contains("exited");
+    if !indicates_stop {
+        return None;
+    }
+    let marker = "with id \"";
+    let start = body.find(marker)? + marker.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    let id = &rest[..end];
+    is_valid_conversation_id(id).then(|| id.to_owned())
+}
+
+fn parse_system_message_raw(content: &str) -> Option<(String, Option<String>, String)> {
     let start = content.find("[Message] ")?;
     let rest = &content[start + "[Message] ".len()..];
     let body_marker = " content=";
@@ -842,7 +1537,8 @@ fn parse_system_message(content: &str) -> Option<(String, Option<String>, String
             timestamp = Some(value.to_owned());
         }
     }
-    let sender = sender.filter(|s| is_valid_conversation_id(s))?;
+    let sender =
+        sender.filter(|s| s == "system" || is_valid_conversation_id(s) || is_valid_task_id(s))?;
     Some((sender, timestamp, body.trim().to_owned()))
 }
 
@@ -1058,44 +1754,72 @@ mod tests {
     #[test]
     fn synthesize_status_respects_priority_order() {
         assert_eq!(
-            synthesize_status("blocked", true),
+            synthesize_status("blocked", true, true),
             "blocked",
-            "blocked beats subagent_running"
+            "blocked beats subagent_running and parent_working"
         );
         assert_eq!(
-            synthesize_status("blocked", false),
+            synthesize_status("blocked", false, true),
+            "blocked",
+            "blocked beats parent_working"
+        );
+        assert_eq!(
+            synthesize_status("blocked", false, false),
             "blocked",
             "blocked stays blocked"
         );
         assert_eq!(
-            synthesize_status("idle", true),
+            synthesize_status("idle", true, false),
             "subagent_running",
             "running child beats idle"
         );
         assert_eq!(
-            synthesize_status("done", true),
+            synthesize_status("done", true, true),
             "subagent_running",
-            "running child beats done"
+            "running child beats done and parent_working"
         );
         assert_eq!(
-            synthesize_status("working", true),
+            synthesize_status("working", true, false),
             "subagent_running",
             "running child beats working"
         );
         assert_eq!(
-            synthesize_status("unknown", true),
+            synthesize_status("unknown", true, false),
             "subagent_running",
             "running child beats unknown"
         );
         assert_eq!(
-            synthesize_status("working", false),
+            synthesize_status("idle", false, true),
+            "working",
+            "parent working overrides Herdr idle"
+        );
+        assert_eq!(
+            synthesize_status("done", false, true),
+            "working",
+            "parent working overrides Herdr done"
+        );
+        assert_eq!(
+            synthesize_status("unknown", false, true),
+            "working",
+            "parent working overrides Herdr unknown"
+        );
+        assert_eq!(
+            synthesize_status("working", false, false),
             "working",
             "working preserved"
         );
-        assert_eq!(synthesize_status("done", false), "done", "done preserved");
-        assert_eq!(synthesize_status("idle", false), "idle", "idle preserved");
         assert_eq!(
-            synthesize_status("unknown", false),
+            synthesize_status("done", false, false),
+            "done",
+            "done preserved"
+        );
+        assert_eq!(
+            synthesize_status("idle", false, false),
+            "idle",
+            "idle preserved"
+        );
+        assert_eq!(
+            synthesize_status("unknown", false, false),
             "unknown",
             "unknown preserved"
         );
@@ -1461,6 +2185,13 @@ mod tests {
                         {"name": "manage_subagents", "args": {"Action": "\"kill\"", "ConversationIds": format!("[\"{child_id}\"]")}}
                     ]
                 }),
+                json!({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:12Z",
+                    "content": "Stopped the subagent."
+                }),
             ],
         );
         write_transcript(
@@ -1479,7 +2210,7 @@ mod tests {
         enrich_agent(&mut agent, home.path(), now);
         assert_eq!(
             agent.status, "idle",
-            "killed child no longer holds subagent_running"
+            "killed child no longer holds subagent_running once parent turn finishes"
         );
         assert_eq!(
             agent.subagents[0].status, "done",
@@ -1577,6 +2308,7 @@ mod tests {
 
     #[test]
     fn system_message_user_input_is_excluded_without_breaking_subagent_detection() {
+        use std::io::Write as _;
         let sys_user_input = json!({
             "step_index": 5,
             "type": "USER_INPUT",
@@ -1584,10 +2316,7 @@ mod tests {
             "created_at": "2026-12-06T12:00:00Z",
             "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T12:00:00Z sender=child-1 priority=MESSAGE_PRIORITY_HIGH content=`完了しました`\n</SYSTEM_MESSAGE>"
         });
-        assert!(
-            parse_conversation_message(&sys_user_input, 50).is_none(),
-            "harness SYSTEM_MESSAGE USER_INPUT excluded from conversation messages"
-        );
+        assert!(parse_conversation_message(&sys_user_input, 50).is_none());
 
         let bare_sys_user_input = json!({
             "step_index": 6,
@@ -1596,54 +2325,37 @@ mod tests {
             "created_at": "2026-12-06T12:00:01Z",
             "content": "<SYSTEM_MESSAGE>\nbackground task completed\n</SYSTEM_MESSAGE>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T21:00:01+09:00.\n</ADDITIONAL_METADATA>"
         });
-        assert!(
-            parse_conversation_message(&bare_sys_user_input, 60).is_none(),
-            "bare SYSTEM_MESSAGE USER_INPUT with trailing metadata excluded"
-        );
+        assert!(parse_conversation_message(&bare_sys_user_input, 60).is_none());
 
-        // Verify parse_parent_transcript ignores SYSTEM_MESSAGE USER_INPUT for preview
-        // while keeping subagent completion detection from SYSTEM_MESSAGE entries intact.
         let home = tempfile::tempdir().expect("temp home");
         let parent_id = "parent-sys-msg";
         let child_id = "child-sys-done";
-        write_transcript(
+        let path = write_transcript(
             home.path(),
             parent_id,
             &[
                 json!({
-                    "step_index": 0,
-                    "type": "USER_INPUT",
-                    "status": "DONE",
+                    "step_index": 0, "type": "USER_INPUT", "status": "DONE",
                     "created_at": "2026-12-06T06:00:00Z",
                     "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nnoise\n</SYSTEM_MESSAGE>"
                 }),
                 json!({
-                    "step_index": 1,
-                    "type": "USER_INPUT",
-                    "status": "DONE",
+                    "step_index": 1, "type": "USER_INPUT", "status": "DONE",
                     "created_at": "2026-12-06T06:00:01Z",
                     "content": "<USER_REQUEST>\n本来のユーザー発言\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06T15:00:01+09:00.\n</ADDITIONAL_METADATA>"
                 }),
                 json!({
-                    "step_index": 2,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
+                    "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
                     "created_at": "2026-12-06T06:00:02Z",
-                    "tool_calls": [
-                        {"name": "invoke_subagent", "args": {"Role": "\"Worker\"", "Prompt": "\"work\""}}
-                    ]
+                    "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "\"Worker\"", "Prompt": "\"work\""}}]
                 }),
                 json!({
-                    "step_index": 3,
-                    "type": "GENERIC",
-                    "status": "DONE",
+                    "step_index": 3, "type": "GENERIC", "status": "DONE",
                     "created_at": "2026-12-06T06:00:03Z",
                     "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_id}\"}}")
                 }),
                 json!({
-                    "step_index": 4,
-                    "type": "SYSTEM_MESSAGE",
-                    "status": "DONE",
+                    "step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE",
                     "created_at": "2026-12-06T06:00:10Z",
                     "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T06:00:10Z sender={child_id} priority=MESSAGE_PRIORITY_HIGH content=サブエージェント完了報告\n</SYSTEM_MESSAGE>")
                 }),
@@ -1652,22 +2364,520 @@ mod tests {
         let now = parse_rfc3339_epoch_secs("2026-12-06T06:00:20Z").expect("now");
         let mut agent = sample_agent(Some(agy_session(parent_id)), "done");
         enrich_agent(&mut agent, home.path(), now);
-
-        assert_eq!(
-            agent.preview.as_deref(),
-            Some("本来のユーザー発言"),
-            "preview skips SYSTEM_MESSAGE noise and uses cleaned user text"
-        );
-        assert_eq!(agent.status, "done", "subagent reply marks child done");
-        assert_eq!(agent.subagents.len(), 1, "one subagent tracked");
-        assert_eq!(
-            agent.subagents[0].status, "done",
-            "subagent completion detected via SYSTEM_MESSAGE entry"
-        );
+        assert_eq!(agent.preview.as_deref(), Some("本来のユーザー発言"));
+        assert_eq!(agent.status, "working");
+        assert_eq!(agent.subagents.len(), 1);
+        assert_eq!(agent.subagents[0].status, "done");
         assert_eq!(
             agent.subagents[0].summary.as_deref(),
-            Some("サブエージェント完了報告"),
-            "subagent completion summary preserved"
+            Some("サブエージェント完了報告")
+        );
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open parent");
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-06T06:00:15Z",
+                "content": "完了報告を確認しました。"
+            })
+        )
+        .expect("append final response");
+        let mut settled = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut settled, home.path(), now);
+        assert_eq!(settled.status, "done");
+    }
+
+    #[test]
+    fn parent_mid_turn_and_background_task_override_herdr_idle_and_done() {
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "parent-bg-work";
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:05:00Z").expect("now");
+
+        // Mid-turn PLANNER_RESPONSE calling a tool -> working even when Herdr says idle.
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:00Z",
+                    "content": "<USER_REQUEST>\nビルドして\n</USER_REQUEST>"
+                }),
+                json!({
+                    "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:30Z",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo test\""}}]
+                }),
+            ],
+        );
+        let mut agent = sample_agent(Some(agy_session(parent_id)), "idle");
+        enrich_agent(&mut agent, home.path(), now);
+        assert_eq!(agent.status, "working");
+
+        // Background task started + interim tool-less PLANNER_RESPONSE -> still working.
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:00Z",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo test\"", "IsDaemon": false}}]
+                }),
+                json!({
+                    "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                    "created_at": "2026-12-06T06:04:05Z",
+                    "content": format!("Created At: 2026-12-06T15:04:05+09:00\nTool is running as a background task with task id: {parent_id}/task-1\nTask Description: cargo test")
+                }),
+                json!({
+                    "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:10Z",
+                    "content": "バックグラウンドでテストを実行中です。"
+                }),
+            ],
+        );
+        let mut bg_agent = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut bg_agent, home.path(), now);
+        assert_eq!(bg_agent.status, "working");
+
+        // Background task finished + final reply -> settles back to idle.
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:00Z",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo test\""}}]
+                }),
+                json!({
+                    "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                    "created_at": "2026-12-06T06:04:05Z",
+                    "content": format!("Created At: 2026-12-06T15:04:05+09:00\nTool is running as a background task with task id: {parent_id}/task-1\nTask Description: cargo test")
+                }),
+                json!({
+                    "step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:40Z",
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T06:04:40Z sender={parent_id}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{parent_id}/task-1\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:45Z",
+                    "content": "テストが完了しました。"
+                }),
+            ],
+        );
+        let mut done_agent = sample_agent(Some(agy_session(parent_id)), "idle");
+        enrich_agent(&mut done_agent, home.path(), now);
+        assert_eq!(done_agent.status, "idle");
+    }
+
+    #[test]
+    fn daemon_background_task_and_checkpoint_do_not_hold_working_status() {
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "parent-daemon-cp";
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:05:00Z").expect("now");
+
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:00Z",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"npm run dev\"", "IsDaemon": true}}]
+                }),
+                json!({
+                    "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                    "created_at": "2026-12-06T06:04:05Z",
+                    "content": format!("Created At: 2026-12-06T15:04:05+09:00\nTool is running as a background task with task id: {parent_id}/task-1\nTask Description: npm run dev")
+                }),
+                json!({
+                    "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:10Z",
+                    "content": "dev サーバーを起動しました。"
+                }),
+            ],
+        );
+        let mut daemon_agent = sample_agent(Some(agy_session(parent_id)), "idle");
+        enrich_agent(&mut daemon_agent, home.path(), now);
+        assert_eq!(daemon_agent.status, "idle");
+
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:50Z",
+                    "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"
+                }),
+                json!({
+                    "step_index": 1, "type": "CHECKPOINT", "status": "DONE",
+                    "created_at": "2026-12-06T06:04:51Z",
+                    "content": "# Resuming from a compaction"
+                }),
+            ],
+        );
+        let mut compacted = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut compacted, home.path(), now);
+        assert_eq!(compacted.status, "done");
+    }
+
+    #[test]
+    fn extract_subagent_ignores_metadata_list_output_and_self_conversation_id() {
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "a2153f3e-f217-49ed-8bce-20a954d751e7";
+        let real_child = "323496a8-ee9e-450b-9128-f44349b20c92";
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:00Z",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "\"env\""}},
+                        {"name": "manage_subagents", "args": {"Action": "\"list\""}},
+                        {"name": "read_file", "args": {"Path": "\"/repo/src/agy.rs\""}}
+                    ]
+                }),
+                // Real-world moca bug: ANTIGRAVITY_SOURCE_METADATA contains parent's own conversationId.
+                json!({
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:01Z",
+                    "content": format!("Created At: 2026-12-06T15:00:01+09:00\nCompleted At: 2026-12-06T15:00:02+09:00\nCommand exited with code 0.\n\nCommand output:\nANTIGRAVITY_SOURCE_METADATA={{\"conversationId\":\"{parent_id}\"}}")
+                }),
+                // Real-world voice-desk manage_subagents(list) output.
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:02Z",
+                    "content": "Created At: 2026-12-06T15:00:02+09:00\nYou have 1 active subagent(s):\n[{\"role\":\"Worker\",\"conversationId\":\"fake-from-list-1\"}]"
+                }),
+                // read_file quoting the marker string inside source code.
+                json!({
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:03Z",
+                    "content": "Showing lines 1-10 of 10\n1: Created the following subagent:\n2: {\"conversationId\": \"fake-from-read-1\"}"
+                }),
+                // Legitimate invoke_subagent call and response.
+                json!({
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:04Z",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "\"Real Worker\"", "Prompt": "\"do real work\""}}
+                    ]
+                }),
+                json!({
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:05Z",
+                    "content": format!("Created At: 2026-12-06T15:00:05+09:00\nCompleted At: 2026-12-06T15:00:05+09:00\nCreated the following subagent:\n{{\n  \"conversationId\": \"{real_child}\"\n}}")
+                }),
+                json!({
+                    "step_index": 6,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:06Z",
+                    "content": "サブエージェントを起動しました。"
+                }),
+            ],
+        );
+        write_transcript(
+            home.path(),
+            real_child,
+            &[json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:00:10Z",
+                "content": "Done."
+            })],
+        );
+
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:01:00Z").expect("now");
+        let mut agent = sample_agent(Some(agy_session(parent_id)), "idle");
+        enrich_agent(&mut agent, home.path(), now);
+
+        assert_eq!(
+            agent.subagents.len(),
+            1,
+            "only the real child is registered"
+        );
+        assert_eq!(agent.subagents[0].conversation_id, real_child);
+        assert_eq!(agent.status, "idle", "no phantom running subagent");
+    }
+
+    fn seed_crashed_and_stale_children(
+        home: &Path,
+        parent_id: &str,
+        crashed_child: &str,
+        stale_child: &str,
+        finish_child: &str,
+    ) {
+        write_transcript(
+            home,
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:00Z",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "\"Crashed\"", "Prompt": "\"p1\""}},
+                        {"name": "invoke_subagent", "args": {"Role": "\"Stale\"", "Prompt": "\"p2\""}},
+                        {"name": "invoke_subagent", "args": {"Role": "\"Finished\"", "Prompt": "\"p3\""}}
+                    ]
+                }),
+                json!({
+                    "step_index": 1, "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:01Z",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{crashed_child}\"}}")
+                }),
+                json!({
+                    "step_index": 2, "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:02Z",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{stale_child}\"}}")
+                }),
+                json!({
+                    "step_index": 3, "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:03Z",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{finish_child}\"}}")
+                }),
+                json!({
+                    "step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                    "created_at": "2026-12-06T10:57:49Z",
+                    "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T10:57:49Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Task Implementer (self) with id \"{crashed_child}\" encountered an error and has either stopped or failed to start execution: NOT_FOUND (code 404)\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T10:58:00Z",
+                    "content": "完了しました。"
+                }),
+            ],
+        );
+        write_transcript(
+            home,
+            crashed_child,
+            &[json!({
+                "step_index": 50, "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-12-06T10:57:41Z",
+                "content": "Command exited with code 0."
+            })],
+        );
+        write_transcript(
+            home,
+            stale_child,
+            &[json!({
+                "step_index": 12, "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-12-06T10:56:00Z",
+                "content": "Command exited with code 0."
+            })],
+        );
+        write_transcript(
+            home,
+            finish_child,
+            &[
+                json!({
+                    "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:10Z",
+                    "tool_calls": [{"name": "finish", "args": {}}]
+                }),
+                json!({
+                    "step_index": 2, "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-06T10:55:11Z",
+                    "content": "Created At: 2026-12-06T19:55:11+09:00\nCompleted At: 2026-12-06T19:55:11+09:00\nTask is complete. Summarize what you did."
+                }),
+            ],
+        );
+    }
+
+    #[test]
+    fn crashed_and_stale_child_subagents_never_stick_as_running() {
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "voice-desk-parent";
+        seed_crashed_and_stale_children(
+            home.path(),
+            parent_id,
+            "17a97e43-b128-4722-b41c-689bd256d761",
+            "stale-child-9999",
+            "finish-tool-child",
+        );
+
+        let shortly_after = parse_rfc3339_epoch_secs("2026-12-06T10:58:10Z").expect("ts");
+        let mut agent_soon = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut agent_soon, home.path(), shortly_after);
+        assert_eq!(agent_soon.subagents[0].status, "error");
+        assert_eq!(agent_soon.subagents[1].status, "running");
+        assert_eq!(agent_soon.subagents[2].status, "done");
+
+        let later = parse_rfc3339_epoch_secs("2026-12-06T12:00:00Z").expect("ts");
+        let mut agent_later = sample_agent(Some(agy_session(parent_id)), "done");
+        enrich_agent(&mut agent_later, home.path(), later);
+        assert_eq!(agent_later.subagents[0].status, "error");
+        assert_eq!(agent_later.subagents[1].status, "error");
+        assert_eq!(agent_later.subagents[2].status, "done");
+        assert_eq!(agent_later.status, "done");
+    }
+
+    #[test]
+    fn enrich_agent_resolves_parent_when_herdr_reports_running_child_session() {
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "parent-live-1";
+        let child_id = "child-live-1";
+        write_transcript(
+            home.path(),
+            parent_id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:00Z",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "\"Task Implementer\"", "Prompt": "\"fix bug\""}}
+                    ]
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:01Z",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_id}\"}}")
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:02Z",
+                    "content": "サブエージェントへ委譲しました。"
+                }),
+            ],
+        );
+        write_transcript(
+            home.path(),
+            child_id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:00:01Z",
+                    "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T06:00:01Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=fix bug\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T06:01:00Z",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"toolSummary": "\"Running tests\""}}
+                    ]
+                }),
+            ],
+        );
+
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:01:30Z").expect("now");
+        // Herdr reports the active child's conversation ID AND herdr_status="idle".
+        let mut agent = sample_agent(Some(agy_session(child_id)), "idle");
+        enrich_agent(&mut agent, home.path(), now);
+
+        assert_eq!(
+            agent.status, "subagent_running",
+            "resolving parent turns Herdr child-session idle into subagent_running"
+        );
+        assert_eq!(agent.subagents.len(), 1, "parent subagents populated");
+        assert_eq!(agent.subagents[0].conversation_id, child_id);
+        assert_eq!(agent.subagents[0].status, "running");
+        assert_eq!(
+            agent.preview.as_deref(),
+            Some("サブエージェントへ委譲しました。"),
+            "parent preview preserved"
+        );
+
+        let watched = watched_transcript_paths(&agent, home.path());
+        assert!(
+            watched
+                .iter()
+                .any(|p| p.to_string_lossy().contains(parent_id)),
+            "watches resolved parent transcript: {watched:?}"
+        );
+        assert!(
+            watched
+                .iter()
+                .any(|p| p.to_string_lossy().contains(child_id)),
+            "watches reported child transcript: {watched:?}"
+        );
+    }
+
+    #[test]
+    fn bloated_transcript_reads_tail_and_survives_oversized_and_invalid_lines() {
+        use std::fmt::Write as _;
+        let home = tempfile::tempdir().expect("temp home");
+        let parent_id = "bloated-parent";
+        let path = home
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(parent_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+
+        let mut content = String::new();
+        for idx in 0..80 {
+            let _ = writeln!(
+                content,
+                "{}",
+                json!({
+                    "step_index": idx,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T05:00:00Z",
+                    "content": "x".repeat(200)
+                })
+            );
+        }
+        let _ = writeln!(
+            content,
+            "{{\"step_index\":81,\"type\":\"GENERIC\",\"content\":\"{}\"}}",
+            "y".repeat(700)
+        );
+        content.push_str("{broken-json-line\n");
+        let _ = writeln!(
+            content,
+            "{}",
+            json!({
+                "step_index": 82,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T06:04:50Z",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"toolSummary": "\"Tail command\""}}
+                ]
+            })
+        );
+        fs::write(&path, content).expect("write bloated transcript");
+
+        let analysis = parse_parent_transcript_with_limits(&path, Some(parent_id), 4096, 512)
+            .expect("tail parsed");
+        let now = parse_rfc3339_epoch_secs("2026-12-06T06:05:00Z").expect("now");
+        assert!(
+            parent_is_working(&analysis, now),
+            "tail active tool call is still detected past max_bytes, oversized line, and invalid JSON"
         );
     }
 }

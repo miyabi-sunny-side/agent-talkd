@@ -289,17 +289,27 @@
 
     const sse = connectEvents({
       onOpen: () => {
-        sseLive = true;
+        if (!sseLive) {
+          sseLive = true;
+          scheduleFallbackPoll();
+        }
       },
       onError: () => {
-        sseLive = false;
+        if (sseLive) {
+          sseLive = false;
+          scheduleFallbackPoll();
+        }
       },
       onEvent: (type, payload) => {
         if (disposed) return;
+        const wasLive = sseLive;
         sseLive = true;
+        // Invalidate any older in-flight /api/agents fetch so it cannot clobber newer SSE state.
+        generation++;
         overview = applySseMessage(overview, type, payload);
         phase = "ready";
         reason = "";
+        if (!wasLive) scheduleFallbackPoll();
       },
     });
 

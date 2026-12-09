@@ -1413,6 +1413,159 @@ fn sse_events_streams_snapshot_subagent_completion_and_blocked_transitions() {
     assert_eq!(data["added"], json!(["w1:p9"]), "added pane reported");
 }
 
+fn append_agy_lines(path: &std::path::Path, lines: &[Value]) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open transcript for append");
+    for line in lines {
+        writeln!(file, "{line}").expect("append transcript line");
+    }
+}
+
+fn seed_moca_background_parent(home: &std::path::Path, parent_id: &str) -> std::path::PathBuf {
+    write_agy_transcript(
+        home,
+        parent_id,
+        &[
+            json!({
+                "step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:00Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo test\""}}]
+            }),
+            json!({
+                "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-09T05:00:05Z",
+                "content": format!("Created At: 2026-12-09T14:00:05+09:00\nTool is running as a background task with task id: {parent_id}/task-1\nTask Description: cargo test")
+            }),
+            json!({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:06Z",
+                "content": "テスト実行中です。"
+            }),
+        ],
+    )
+}
+
+fn handoff_to_running_child(
+    home: &std::path::Path,
+    parent_path: &std::path::Path,
+    parent_id: &str,
+    child_id: &str,
+) -> std::path::PathBuf {
+    let child_path = write_agy_transcript(
+        home,
+        child_id,
+        &[
+            json!({
+                "step_index": 0, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:10Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09T05:00:10Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=verify\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:12Z",
+                "tool_calls": [{"name": "run_command", "args": {"toolSummary": "\"Verify\""}}]
+            }),
+        ],
+    );
+    append_agy_lines(
+        parent_path,
+        &[
+            json!({
+                "step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:09Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09T05:00:09Z sender={parent_id}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{parent_id}/task-1\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:10Z",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "\"Verifier\"", "Prompt": "\"verify\""}}]
+            }),
+            json!({
+                "step_index": 5, "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-12-09T05:00:10Z",
+                "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_id}\"}}")
+            }),
+            json!({
+                "step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-09T05:00:11Z",
+                "content": "検証をサブエージェントへ委譲しました。"
+            }),
+        ],
+    );
+    child_path
+}
+
+#[test]
+fn agy_parent_background_work_and_child_session_handoff_stay_consistent_over_http_and_sse() {
+    let home = tempfile::tempdir().expect("create temp HOME");
+    let parent_id = "agy-moca-parent";
+    let child_id = "agy-moca-child";
+    let parent_path = seed_moca_background_parent(home.path(), parent_id);
+
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "term-agy-moca",
+        "workspace_id": "w1",
+        "agent": "agy",
+        "agent_status": "idle",
+        "agent_session": {
+            "source": "herdr:antigravity_cli",
+            "agent": "agy",
+            "kind": "id",
+            "value": parent_id
+        }
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    let (_process, port) = start(&fixture, home.path());
+
+    let (status, overview) = request(port, "GET", "/api/agents", None, "");
+    assert_eq!(status, 200, "{overview}");
+    assert_eq!(overview["agents"][0]["status"], "working");
+
+    let mut sse = SseReader::connect(port);
+    let (event, snapshot) = sse.next_event();
+    assert_eq!(event, "snapshot");
+    assert_eq!(snapshot["agents"][0]["status"], "working");
+
+    let child_path = handoff_to_running_child(home.path(), &parent_path, parent_id, child_id);
+    fixture.update(|state| {
+        state["row"]["agent_session"]["value"] = json!(child_id);
+        state["row"]["agent_status"] = json!("idle");
+    });
+
+    let mut saw_subagent_running = false;
+    for _ in 0..5 {
+        let (name, data) = sse.next_event();
+        if name == "agent_status" && data["status"] == "subagent_running" {
+            saw_subagent_running = true;
+            assert_eq!(data["agent"]["subagents"][0]["conversation_id"], child_id);
+            assert_eq!(data["agent"]["subagents"][0]["status"], "running");
+            break;
+        }
+    }
+    assert!(saw_subagent_running);
+
+    append_agy_lines(
+        &child_path,
+        &[json!({
+            "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-12-09T05:00:20Z",
+            "content": "All checks passed."
+        })],
+    );
+    let mut saw_settled = false;
+    for _ in 0..5 {
+        let (name, data) = sse.next_event();
+        if name == "agent_status" && data["status"] == "idle" {
+            saw_settled = true;
+            break;
+        }
+    }
+    assert!(saw_settled);
+}
+
 fn start_with_bin_dir(
     fixture: &support::HerdrFixture,
     home: &std::path::Path,

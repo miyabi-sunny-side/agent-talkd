@@ -85,4 +85,37 @@ describe("SSE state reducer", () => {
     expect(blocked.agents[0]!.status).toBe("blocked");
     expect(blocked.agents[0]!.preview).toBe("Allow bash?");
   });
+
+  it("tracks working -> done -> idle transitions and ignores malformed subagent_updated lists", () => {
+    const working = applySseMessage(baseOverview, "agent_status", {
+      pane_id: "w1:p1",
+      status: "working",
+      herdr_status: "idle",
+      preview: "cargo test 実行中",
+    });
+    expect(working.agents[0]!.status).toBe("working");
+    expect(working.agents[0]!.herdr_status).toBe("idle");
+
+    const ignoredMalformed = applySseMessage(working, "subagent_updated", {
+      pane_id: "w1:p1",
+      status: "working",
+      subagents: [{ bad: true }],
+    });
+    expect(ignoredMalformed.agents[0]!.subagents).toEqual([]);
+
+    const reconnected = applySseMessage(working, "snapshot", {
+      agents: [
+        {
+          ...baseOverview.agents[0]!,
+          status: "done",
+          herdr_status: "done",
+          preview: "完了しました",
+        },
+      ],
+      workspaces: baseOverview.workspaces,
+      tabs: baseOverview.tabs,
+    });
+    expect(reconnected.agents[0]!.status).toBe("done");
+    expect(reconnected.agents[0]!.preview).toBe("完了しました");
+  });
 });
