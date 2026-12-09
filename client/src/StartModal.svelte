@@ -1,18 +1,30 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import {
     createPreset,
     deletePreset,
     errorReason,
     fetchKinds,
+    fetchProjects,
     startAgent,
     updatePreset,
     type Agent,
     type LaunchPreset,
     type Overview,
     type Placement,
+    type ProjectCandidate,
   } from "./api";
   import Icon from "./Icon.svelte";
+  import {
+    defaultPlacementWhere,
+    deriveBaseNameFromCwd,
+    filterProjects,
+    findMatchingProjectByCwd,
+    mergeWithFallbackProjects,
+    readLastLaunchWorkspace,
+    saveLastLaunchWorkspace,
+    suggestPaneName,
+  } from "./launch";
   import Modal from "./Modal.svelte";
 
   let {
@@ -32,18 +44,52 @@
   } = $props();
 
   const OTHER = "";
+  const LISTBOX_ID = "start-project-listbox";
+
+  function candidateKey(item: ProjectCandidate): string {
+    return `${item.cwd ?? ""}::${item.project ?? item.name}`;
+  }
+
+  const initialExistingNames = untrack(() =>
+    overview.agents.map((a) => a.name).filter(Boolean),
+  );
+  const initialCwd = untrack(
+    () => beside?.cwd || overview.agents[0]?.cwd || presets[0]?.cwd || "",
+  );
+  const initialAutoName = suggestPaneName(
+    deriveBaseNameFromCwd(initialCwd),
+    initialExistingNames,
+  );
+  const initialWhere = untrack(() =>
+    defaultPlacementWhere(overview, beside, readLastLaunchWorkspace()),
+  );
+
   let tab = $state<"launch" | "presets">("launch");
   let selectedPresetId = $state<string>(untrack(() => presets[0]?.id ?? ""));
   let kinds = $state<string[]>([]);
-  let kind = $state("agy");
+  let kind = $state(untrack(() => presets[0]?.kind ?? "agy"));
   let otherKind = $state("");
-  let argsText = $state("");
-  let cwd = $state(untrack(() => beside?.cwd || overview.agents[0]?.cwd || ""));
-  let where = $state(untrack(() => (beside ? "split:right" : "workspace")));
-  let name = $state("");
+  let argsText = $state(untrack(() => presets[0]?.args.join(" ") ?? ""));
+  let cwd = $state(initialCwd);
+  let where = $state(initialWhere);
+  let name = $state(initialAutoName);
+  let autoSuggestedName = $state(initialAutoName);
+  let nameEditedByUser = $state(false);
+  let cwdEditedByUser = $state(false);
   let starting = $state(false);
   let failure = $state("");
   let notStarted = $state<{ pane: string; message: string } | null>(null);
+
+  // Project picker state.
+  let serverProjects = $state<ProjectCandidate[]>([]);
+  let projectsLoading = $state(true);
+  let projectsFallbackNote = $state("");
+  let projectQuery = $state("");
+  let selectedProjectKey = $state<string | null>(null);
+  let projectListOpen = $state(true);
+  let activeProjectIndex = $state(0);
+  let comboboxEl = $state<HTMLElement | undefined>();
+  let projectInputEl = $state<HTMLInputElement | undefined>();
 
   // Preset CRUD state.
   let editingPresetId = $state<string | null>(null);
@@ -54,8 +100,18 @@
   let pOrder = $state(10);
   let pBusy = $state(false);
 
+  const existingPaneNames = $derived(
+    overview.agents.map((a) => a.name).filter(Boolean),
+  );
+  const allProjects = $derived(
+    mergeWithFallbackProjects(serverProjects, overview, presets),
+  );
+  const filteredProjects = $derived(filterProjects(allProjects, projectQuery));
   const directories = $derived([
-    ...new Set(overview.agents.map((a) => a.cwd).filter(Boolean)),
+    ...new Set([
+      ...allProjects.map((p) => p.cwd).filter((d): d is string => Boolean(d)),
+      ...overview.agents.map((a) => a.cwd).filter(Boolean),
+    ]),
   ]);
   const selectedPreset = $derived(
     presets.find((p) => p.id === selectedPresetId) ?? null,
@@ -67,8 +123,123 @@
         ? otherKind.trim()
         : kind,
   );
+  const matchedProject = $derived(
+    allProjects.find((p) => candidateKey(p) === selectedProjectKey) ??
+      findMatchingProjectByCwd(allProjects, cwd),
+  );
+
+  $effect(() => {
+    if (activeProjectIndex >= filteredProjects.length) {
+      activeProjectIndex = Math.max(0, filteredProjects.length - 1);
+    }
+  });
+
+  function updateAutoName(baseName: string, force = false) {
+    if (
+      !force &&
+      nameEditedByUser &&
+      name.trim() !== "" &&
+      name !== autoSuggestedName
+    ) {
+      return;
+    }
+    const next = suggestPaneName(baseName, existingPaneNames);
+    name = next;
+    autoSuggestedName = next;
+    if (force) nameEditedByUser = false;
+  }
+
+  function applyProject(candidate: ProjectCandidate) {
+    selectedProjectKey = candidateKey(candidate);
+    projectQuery = candidate.project || candidate.name;
+    projectListOpen = false;
+    if (candidate.cwd) {
+      cwd = candidate.cwd;
+      cwdEditedByUser = true;
+    }
+    const shouldUpdateName =
+      !nameEditedByUser || !name.trim() || name === autoSuggestedName;
+    if (shouldUpdateName) {
+      updateAutoName(candidate.name, true);
+    }
+  }
+
+  function clearProjectSearch() {
+    projectQuery = "";
+    selectedProjectKey = null;
+    projectListOpen = true;
+    activeProjectIndex = 0;
+    void tick().then(() => projectInputEl?.focus());
+  }
+
+  function onProjectInput(event: Event) {
+    projectQuery = (event.currentTarget as HTMLInputElement).value;
+    selectedProjectKey = null;
+    projectListOpen = true;
+    activeProjectIndex = 0;
+  }
+
+  function onProjectKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (!projectListOpen) {
+        projectListOpen = true;
+        activeProjectIndex = 0;
+      } else if (filteredProjects.length > 0) {
+        activeProjectIndex = (activeProjectIndex + 1) % filteredProjects.length;
+      }
+      scrollActiveOptionIntoView();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!projectListOpen) {
+        projectListOpen = true;
+        activeProjectIndex = Math.max(0, filteredProjects.length - 1);
+      } else if (filteredProjects.length > 0) {
+        activeProjectIndex =
+          (activeProjectIndex - 1 + filteredProjects.length) %
+          filteredProjects.length;
+      }
+      scrollActiveOptionIntoView();
+    } else if (event.key === "Enter" && projectListOpen) {
+      const active = filteredProjects[activeProjectIndex];
+      if (active) {
+        event.preventDefault();
+        applyProject(active);
+      }
+    } else if (event.key === "Escape" && projectListOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      projectListOpen = false;
+    } else if (event.key === "Tab") {
+      projectListOpen = false;
+    }
+  }
+
+  function scrollActiveOptionIntoView() {
+    void tick().then(() => {
+      const option = comboboxEl?.querySelector<HTMLElement>(
+        `#${LISTBOX_ID}-opt-${activeProjectIndex}`,
+      );
+      if (option && typeof option.scrollIntoView === "function") {
+        option.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function onCwdInput(event: Event) {
+    cwd = (event.currentTarget as HTMLInputElement).value;
+    cwdEditedByUser = true;
+    selectedProjectKey = null;
+    updateAutoName(deriveBaseNameFromCwd(cwd));
+  }
+
+  function onNameInput(event: Event) {
+    name = (event.currentTarget as HTMLInputElement).value;
+    nameEditedByUser = true;
+  }
 
   function selectPreset(preset: LaunchPreset | null) {
+    const prevPresetCwd = selectedPreset?.cwd ?? null;
     if (!preset) {
       selectedPresetId = "";
       return;
@@ -76,27 +247,44 @@
     selectedPresetId = preset.id;
     kind = preset.kind;
     argsText = preset.args.join(" ");
-    if (!beside && preset.cwd) cwd = preset.cwd;
+    if (
+      preset.cwd &&
+      (!cwd.trim() ||
+        (!cwdEditedByUser && !beside && preset.cwd !== prevPresetCwd))
+    ) {
+      cwd = preset.cwd;
+      updateAutoName(deriveBaseNameFromCwd(preset.cwd));
+    }
   }
 
   onMount(async () => {
-    if (presets[0]) {
-      selectPreset(presets[0]);
-    }
-    try {
-      kinds = await fetchKinds();
+    const [kindsResult, projectsResult] = await Promise.allSettled([
+      fetchKinds(),
+      fetchProjects(),
+    ]);
+
+    if (kindsResult.status === "fulfilled") {
+      kinds = kindsResult.value;
       if (!selectedPreset && !kinds.includes(kind)) kind = kinds[0] ?? OTHER;
-    } catch (error) {
-      if (!selectedPreset) {
-        failure = `CLI の種類を読めません: ${errorReason(error)}。名前で指定できます。`;
-        kind = OTHER;
-      }
+    } else if (!selectedPreset) {
+      failure = `CLI の種類を読めません: ${errorReason(kindsResult.reason)}。名前で指定できます。`;
+      kind = OTHER;
+    }
+
+    projectsLoading = false;
+    if (projectsResult.status === "fulfilled") {
+      serverProjects = projectsResult.value;
+      projectsFallbackNote = "";
+    } else {
+      projectsFallbackNote =
+        "プロジェクト一覧を取得できませんでした。稼働中 pane や自由入力で起動できます。";
     }
   });
 
   function placement(): Placement {
     if (where === "workspace") return { kind: "workspace" };
-    const [mode, value] = where.split(":") as [string, string];
+    const [mode, ...rest] = where.split(":");
+    const value = rest.join(":");
     if (mode === "split" && beside) {
       return {
         kind: "split",
@@ -114,15 +302,19 @@
     failure = "";
     notStarted = null;
     try {
+      const targetPlacement = placement();
       const parsedArgs = argsText.trim().split(/\s+/).filter(Boolean);
       const launch = await startAgent({
-        placement: placement(),
+        placement: targetPlacement,
         preset_id: selectedPreset ? selectedPreset.id : null,
         cwd: cwd.trim(),
         kind: chosenKind,
         args: parsedArgs,
         name: name.trim() || null,
       });
+      if (targetPlacement.kind === "tab") {
+        saveLastLaunchWorkspace(targetPlacement.workspace_id);
+      }
       if (launch.started) onopen(launch.pane_id, true);
       else
         notStarted = {
@@ -175,8 +367,8 @@
         const created = await createPreset(payload);
         selectedPresetId = created.id;
       }
-      editingPresetId = null;
       await onpresetschanged?.();
+      editingPresetId = null;
     } catch (error) {
       failure = errorReason(error);
     } finally {
@@ -232,115 +424,268 @@
   </div>
 
   {#if tab === "launch"}
-    {#if presets.length > 0}
-      <div class="preset-grid" role="group" aria-label="起動プリセット">
-        {#each presets as preset (preset.id)}
-          <button
-            type="button"
-            class="preset-card"
-            class:selected={selectedPresetId === preset.id}
-            onclick={() => selectPreset(preset)}
-          >
-            <div class="preset-top">
-              <strong>{preset.name}</strong>
-              <span class="pill pill-muted mono">{preset.kind}</span>
-            </div>
-            {#if preset.args.length > 0}
-              <code class="preset-args">{preset.args.join(" ")}</code>
-            {/if}
-          </button>
-        {/each}
-        <button
-          type="button"
-          class="preset-card custom"
-          class:selected={selectedPresetId === ""}
-          onclick={() => selectPreset(null)}
-        >
-          <div class="preset-top">
-            <strong>カスタム起動</strong>
-            <span class="pill pill-muted">自由指定</span>
-          </div>
-          <span class="preset-sub">CLI 種別と引数を手動で指定</span>
-        </button>
-      </div>
-    {/if}
-
     <form class="manage-form" onsubmit={submit}>
-      {#if !selectedPreset}
-        <label class="field">
-          <span>CLI の種類</span>
-          <select bind:value={kind} data-autofocus>
-            {#each kinds as option (option)}
-              <option value={option}>{option}</option>
+      {#if presets.length > 0}
+        <section class="launch-section" aria-label="起動プリセット">
+          <div class="preset-grid" role="group" aria-label="起動プリセット">
+            {#each presets as preset (preset.id)}
+              <button
+                type="button"
+                class="preset-card"
+                class:selected={selectedPresetId === preset.id}
+                aria-pressed={selectedPresetId === preset.id}
+                onclick={() => selectPreset(preset)}
+              >
+                <div class="preset-top">
+                  <strong>{preset.name}</strong>
+                  <span class="pill pill-muted mono">{preset.kind}</span>
+                </div>
+                {#if preset.args.length > 0}
+                  <code class="preset-args">{preset.args.join(" ")}</code>
+                {/if}
+              </button>
             {/each}
-            <option value={OTHER}>その他（名前で指定）</option>
-          </select>
-        </label>
-        {#if kind === OTHER}
+            <button
+              type="button"
+              class="preset-card custom"
+              class:selected={selectedPresetId === ""}
+              aria-pressed={selectedPresetId === ""}
+              onclick={() => selectPreset(null)}
+            >
+              <div class="preset-top">
+                <strong>カスタム起動</strong>
+                <span class="pill pill-muted">自由指定</span>
+              </div>
+              <span class="preset-sub">CLI 種別と引数を手動で指定</span>
+            </button>
+          </div>
+        </section>
+      {/if}
+
+      {#if !selectedPreset}
+        <section class="launch-section custom-cli-section">
           <label class="field">
-            <span>種類の名前</span>
+            <span>CLI の種類</span>
+            <select
+              value={kind}
+              onchange={(event) => (kind = event.currentTarget.value)}
+            >
+              {#each kinds as option (option)}
+                <option value={option}>{option}</option>
+              {/each}
+              <option value={OTHER}>その他（名前で指定）</option>
+            </select>
+          </label>
+          {#if kind === OTHER}
+            <label class="field">
+              <span>種類の名前</span>
+              <input
+                bind:value={otherKind}
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="omp など"
+              />
+            </label>
+          {/if}
+          <label class="field">
+            <span>追加引数（任意・スペース区切り）</span>
             <input
-              bind:value={otherKind}
+              bind:value={argsText}
+              class="mono"
               autocomplete="off"
               autocapitalize="off"
               spellcheck="false"
-              placeholder="omp など"
+              placeholder="例: --dangerously-skip-permissions"
             />
           </label>
-        {/if}
-        <label class="field">
-          <span>追加引数（任意・スペース区切り）</span>
+        </section>
+      {/if}
+
+      <section
+        class="launch-section project-picker"
+        bind:this={comboboxEl}
+        aria-label="プロジェクト選択"
+      >
+        <div class="project-field-head">
+          <label class="field-label" for="start-project-search">
+            プロジェクト
+          </label>
+          {#if projectsLoading && allProjects.length === 0}
+            <span class="field-meta" role="status">候補を取得中…</span>
+          {:else if matchedProject}
+            <span class="field-meta mono">
+              {matchedProject.project || matchedProject.name}
+            </span>
+          {/if}
+        </div>
+
+        <div class="combobox-row">
           <input
-            bind:value={argsText}
+            id="start-project-search"
+            bind:this={projectInputEl}
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={projectListOpen}
+            aria-controls={LISTBOX_ID}
+            aria-activedescendant={projectListOpen &&
+            filteredProjects[activeProjectIndex]
+              ? `${LISTBOX_ID}-opt-${activeProjectIndex}`
+              : undefined}
+            value={projectQuery}
+            oninput={onProjectInput}
+            onkeydown={onProjectKeydown}
+            onclick={() => (projectListOpen = true)}
             autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
-            placeholder="例: --dangerously-skip-permissions"
+            placeholder="プロジェクト名・owner/repo・パスで絞り込み"
+            data-autofocus
+          />
+          {#if projectQuery}
+            <button
+              type="button"
+              class="icon-btn-sm combo-clear"
+              aria-label="プロジェクト検索をクリア"
+              onclick={clearProjectSearch}
+            >
+              <Icon name="x" />
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="icon-btn-sm combo-toggle"
+            aria-label={projectListOpen
+              ? "プロジェクト候補を閉じる"
+              : "プロジェクト候補を開く"}
+            aria-expanded={projectListOpen}
+            aria-controls={LISTBOX_ID}
+            onclick={() => (projectListOpen = !projectListOpen)}
+          >
+            <Icon name={projectListOpen ? "chevron-down" : "chevron-right"} />
+          </button>
+        </div>
+
+        {#if projectsFallbackNote}
+          <p class="field-hint" role="status">{projectsFallbackNote}</p>
+        {/if}
+
+        {#if projectListOpen}
+          {#if filteredProjects.length > 0}
+            <div
+              id={LISTBOX_ID}
+              class="project-listbox"
+              role="listbox"
+              aria-label="プロジェクト候補"
+            >
+              {#each filteredProjects as item, index (candidateKey(item))}
+                {@const isSelected =
+                  matchedProject !== null &&
+                  candidateKey(matchedProject) === candidateKey(item)}
+                {@const isActive = index === activeProjectIndex}
+                <button
+                  type="button"
+                  id={`${LISTBOX_ID}-opt-${index}`}
+                  role="option"
+                  tabindex="-1"
+                  aria-selected={isSelected}
+                  class="project-option"
+                  class:active={isActive}
+                  class:selected={isSelected}
+                  onmouseenter={() => (activeProjectIndex = index)}
+                  onmousedown={(event) => event.preventDefault()}
+                  onclick={() => applyProject(item)}
+                >
+                  <span class="project-option-top">
+                    <span class="project-option-title">
+                      <span class="project-option-name">{item.name}</span>
+                      {#if item.project && item.project !== item.name}
+                        <span class="project-option-repo mono">
+                          {item.project}
+                        </span>
+                      {/if}
+                    </span>
+                    {#if item.ready_tasks > 0 || item.active_panes > 0}
+                      <span class="project-option-badges">
+                        {#if item.ready_tasks > 0}
+                          <span class="pill pill-accent mono">
+                            ready {item.ready_tasks}
+                          </span>
+                        {/if}
+                        {#if item.active_panes > 0}
+                          <span class="pill pill-done mono">
+                            稼働 {item.active_panes}
+                          </span>
+                        {/if}
+                      </span>
+                    {/if}
+                  </span>
+                  <span class="project-option-cwd mono">
+                    {item.cwd ?? "作業ディレクトリ未解決（下で指定）"}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {:else if !projectsLoading}
+            <p class="field-hint">
+              一致するプロジェクトはありません。下の作業ディレクトリを直接入力できます。
+            </p>
+          {/if}
+        {/if}
+      </section>
+
+      <section class="launch-section target-section">
+        <label class="field">
+          <span>作業ディレクトリ</span>
+          <input
+            value={cwd}
+            oninput={onCwdInput}
+            class="mono"
+            list="start-directories"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="/home/user/projects/..."
           />
         </label>
-      {/if}
-
-      <label class="field">
-        <span>作業ディレクトリ</span>
-        <input
-          bind:value={cwd}
-          list="start-directories"
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          data-autofocus={selectedPreset ? "" : undefined}
-        />
-      </label>
-      <datalist id="start-directories">
-        {#each directories as directory (directory)}
-          <option value={directory}></option>
-        {/each}
-      </datalist>
-
-      <label class="field">
-        <span>置き場所</span>
-        <select bind:value={where}>
-          {#if beside}
-            <option value="split:right">{beside.name} の右に分ける</option>
-            <option value="split:down">{beside.name} の下に分ける</option>
-          {/if}
-          <option value="workspace">新しい workspace</option>
-          {#each overview.workspaces as workspace (workspace.id)}
-            <option value={`tab:${workspace.id}`}>
-              {workspace.label || workspace.id} に新しいタブ
-            </option>
+        <datalist id="start-directories">
+          {#each directories as directory (directory)}
+            <option value={directory}></option>
           {/each}
-        </select>
-      </label>
+        </datalist>
 
-      <label class="field">
-        <span>名前（任意）</span>
-        <input
-          bind:value={name}
-          autocomplete="off"
-          placeholder="空なら種類と pane の番号"
-        />
-      </label>
+        <div class="field-row">
+          <label class="field">
+            <span>pane 名</span>
+            <input
+              value={name}
+              oninput={onNameInput}
+              autocomplete="off"
+              placeholder="プロジェクト名やディレクトリ名"
+            />
+          </label>
+
+          <label class="field">
+            <span>置き場所</span>
+            <select
+              value={where}
+              onchange={(event) => (where = event.currentTarget.value)}
+            >
+              {#each overview.workspaces as workspace (workspace.id)}
+                <option value={`tab:${workspace.id}`}>
+                  {workspace.label || workspace.id} に新しいタブ
+                </option>
+              {/each}
+              {#if beside}
+                <option value="split:right">{beside.name} の右に分ける</option>
+                <option value="split:down">{beside.name} の下に分ける</option>
+              {/if}
+              <option value="workspace">新しい workspace</option>
+            </select>
+          </label>
+        </div>
+      </section>
 
       {#if failure}
         <p class="manage-failure" role="alert">{failure}</p>
@@ -387,12 +732,17 @@
         <span>追加引数（スペース区切り）</span>
         <input
           bind:value={pArgs}
+          class="mono"
           placeholder="--dangerously-skip-permissions"
         />
       </label>
       <label class="field">
         <span>既定の作業ディレクトリ（任意）</span>
-        <input bind:value={pCwd} placeholder="/home/miyabi/projects/..." />
+        <input
+          bind:value={pCwd}
+          class="mono"
+          placeholder="/home/user/projects/..."
+        />
       </label>
       {#if failure}
         <p class="manage-failure" role="alert">{failure}</p>
@@ -453,28 +803,43 @@
 <style>
   .start-tabs {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
+  }
+  .launch-section {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+  .custom-cli-section,
+  .target-section {
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
   }
   .preset-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-    gap: 8px;
-    margin-bottom: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
+    gap: 6px;
   }
   .preset-card {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 9px 10px;
+    gap: 2px;
+    min-width: 0;
+    padding: 7px 9px;
     border: 1px solid var(--border);
     border-radius: 9px;
     background: var(--surface);
     color: var(--on-surface);
     text-align: left;
     cursor: pointer;
+  }
+  .preset-card:hover {
+    border-color: var(--border-strong);
   }
   .preset-card.selected {
     border-color: var(--accent);
@@ -485,7 +850,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+    min-width: 0;
     font-size: 12.5px;
+  }
+  .preset-top strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .preset-args {
     font-family: var(--mono);
@@ -497,6 +869,168 @@
     font-size: 11px;
     color: var(--muted);
   }
+
+  .project-picker {
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  .project-field-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--on-surface-sub);
+  }
+  .field-meta {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .combobox-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    padding: 0 4px 0 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface);
+  }
+  .combobox-row:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .combobox-row input {
+    flex: 1;
+    min-width: 0;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 0;
+    background: transparent;
+    color: var(--on-surface);
+    font-size: 13px;
+  }
+  .combobox-row input:focus-visible {
+    outline: none;
+  }
+  .combo-clear,
+  .combo-toggle {
+    flex-shrink: 0;
+  }
+  .field-hint {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .project-listbox {
+    margin: 0;
+    padding: 4px;
+    max-height: 148px;
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .project-option {
+    display: flex;
+    width: 100%;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 6px 9px;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--on-surface);
+    text-align: left;
+    cursor: pointer;
+  }
+  .project-option.active {
+    background: var(--surface-selected);
+    border-color: var(--border);
+    border-left-color: var(--accent);
+  }
+  .project-option.selected {
+    background: var(--accent-subtle);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    border-left-color: var(--accent);
+  }
+  .project-option-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .project-option-title {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .project-option-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--on-surface);
+    flex-shrink: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .project-option-repo {
+    font-size: 11px;
+    color: var(--muted);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .project-option-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .project-option-cwd {
+    font-size: 11px;
+    color: var(--on-surface-sub);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .field-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 519px) {
+    .field-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .project-option-repo {
+      display: none;
+    }
+    .preset-card {
+      padding: 6px 8px;
+    }
+  }
+
   .preset-manage-list {
     list-style: none;
     margin: 0;
@@ -524,6 +1058,7 @@
   .preset-manage-meta {
     font-size: 11px;
     color: var(--muted);
+    overflow-wrap: anywhere;
   }
   .preset-manage-actions {
     display: flex;

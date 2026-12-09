@@ -114,6 +114,17 @@ export interface LaunchPreset {
   order: number;
 }
 
+export type ProjectSource = "local" | "task_server" | "pane" | "preset";
+
+export interface ProjectCandidate {
+  name: string;
+  project?: string | null;
+  cwd?: string | null;
+  sources: ProjectSource[];
+  active_panes: number;
+  ready_tasks: number;
+}
+
 export interface PresetInput {
   id?: string;
   name: string;
@@ -284,6 +295,30 @@ export async function fetchKinds(): Promise<string[]> {
   )
     invalid();
   return body.kinds as string[];
+}
+
+function isValidProjectCandidate(value: unknown): value is ProjectCandidate {
+  return (
+    record(value) &&
+    typeof value.name === "string" &&
+    (value.project === undefined || nullable(value.project)) &&
+    (value.cwd === undefined || nullable(value.cwd)) &&
+    Array.isArray(value.sources) &&
+    value.sources.every((s) => typeof s === "string") &&
+    typeof value.active_panes === "number" &&
+    typeof value.ready_tasks === "number"
+  );
+}
+
+export async function fetchProjects(): Promise<ProjectCandidate[]> {
+  const body = await request("/api/projects");
+  if (
+    !record(body) ||
+    !Array.isArray(body.projects) ||
+    !body.projects.every(isValidProjectCandidate)
+  )
+    invalid();
+  return body.projects as unknown as ProjectCandidate[];
 }
 
 export async function fetchConversation(

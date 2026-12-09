@@ -13,6 +13,7 @@ pub struct Config {
     pub http_addr: SocketAddr,
     pub home: PathBuf,
     pub data_dir: PathBuf,
+    pub projects_dir: PathBuf,
     pub herdr_socket: PathBuf,
     pub task_server_url: Option<String>,
     pub log_level: LevelFilter,
@@ -25,6 +26,7 @@ impl Config {
         let http_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
         let data_dir =
             resolve_data_dir(&home, env::var_os("DATA_DIR"), env::var_os("XDG_DATA_HOME"));
+        let projects_dir = resolve_projects_dir(&home, env::var_os("PROJECTS_DIR"));
         let task_server_url = env::var("TASK_SERVER_URL")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -37,6 +39,7 @@ impl Config {
                 env::var_os("HERDR_SESSION"),
             ),
             data_dir,
+            projects_dir,
             home,
             task_server_url,
             log_level: match env::var("LOG_LEVEL").as_deref() {
@@ -63,6 +66,13 @@ fn resolve_data_dir(
         (Some(dir), _) => dir.into(),
         (None, Some(xdg)) => PathBuf::from(xdg).join("agent-talk"),
         (None, None) => home.join(".local/share/agent-talk"),
+    }
+}
+
+fn resolve_projects_dir(home: &Path, projects_dir: Option<OsString>) -> PathBuf {
+    match projects_dir.filter(|s| !s.is_empty()) {
+        Some(dir) => dir.into(),
+        None => home.join("projects"),
     }
 }
 
@@ -153,6 +163,26 @@ mod tests {
             resolve_data_dir(home, Some("".into()), Some("".into())),
             PathBuf::from("/home/user/.local/share/agent-talk"),
             "empty env vars are treated as unset"
+        );
+    }
+
+    #[test]
+    fn projects_dir_prefers_explicit_then_home_projects() {
+        let home = std::path::Path::new("/home/user");
+        assert_eq!(
+            resolve_projects_dir(home, None),
+            PathBuf::from("/home/user/projects"),
+            "defaults to ~/projects"
+        );
+        assert_eq!(
+            resolve_projects_dir(home, Some("".into())),
+            PathBuf::from("/home/user/projects"),
+            "empty PROJECTS_DIR falls back to ~/projects"
+        );
+        assert_eq!(
+            resolve_projects_dir(home, Some("/srv/repos".into())),
+            PathBuf::from("/srv/repos"),
+            "uses explicit PROJECTS_DIR when set"
         );
     }
 }

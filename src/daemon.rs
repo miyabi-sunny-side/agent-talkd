@@ -31,7 +31,7 @@ use crate::{
     config::Config,
     events::{self, EventHub},
     herdr::{Format, Herdr, Placement, Rename, Rows},
-    history, images,
+    history, images, projects,
     store::{BindingInput, PresetInput, SnippetInput, Store, StoreError},
     tasks::TaskServerClient,
     terminal_ws::{self, ControlRegistry},
@@ -106,6 +106,7 @@ struct Console {
     events: EventHub,
     controls: Arc<ControlRegistry>,
     home: PathBuf,
+    projects_dir: PathBuf,
     images: PathBuf,
     // Prevent two browser submissions from interleaving in a terminal input field.
     input: Mutex<()>,
@@ -136,6 +137,7 @@ pub async fn run(config: Config) -> Result<()> {
         events,
         controls: Arc::new(ControlRegistry::new()),
         images: images::directory(&config.home),
+        projects_dir: config.projects_dir,
         home: config.home,
         input: Mutex::new(()),
     });
@@ -253,6 +255,7 @@ async fn handle(console: Arc<Console>, request: Request<Incoming>) -> HttpRespon
         (&Method::GET, "/api/tasks/summary") => {
             tasks_summary(&console, request.uri().query()).await
         }
+        (&Method::GET, "/api/projects") => list_projects(&console).await,
         (&Method::GET, "/api/kinds") => match console.herdr.kinds().await {
             Ok(kinds) => json_response(StatusCode::OK, &json!({"kinds":kinds})),
             Err(error) => adapter_error(&error),
@@ -1255,6 +1258,40 @@ async fn tasks_summary(console: &Console, query: Option<&str>) -> HttpResponse {
         )
         .await;
     json_response(StatusCode::OK, &summary)
+}
+
+async fn list_projects(console: &Console) -> HttpResponse {
+    let projects_dir = console.projects_dir.clone();
+    let local_handle =
+        tokio::task::spawn_blocking(move || projects::scan_local_repos(&projects_dir));
+    let (herdr_overview, task_snapshot) =
+        tokio::join!(console.herdr.list(), console.tasks.snapshot_cached());
+    let local_repos = match local_handle.await {
+        Ok(repos) => repos,
+        Err(error) => {
+            tracing::warn!(%error, "local project scan task failed");
+            Vec::new()
+        }
+    };
+    let agents = match herdr_overview {
+        Ok(overview) => overview.agents,
+        Err(error) => {
+            tracing::debug!(%error, "herdr unavailable during /api/projects; falling back");
+            Vec::new()
+        }
+    };
+    let presets = console.store.list_presets();
+    let bindings = console.store.list_bindings();
+    let candidates = projects::collect_candidates(
+        &console.home,
+        &console.projects_dir,
+        &local_repos,
+        &agents,
+        &presets,
+        &bindings,
+        task_snapshot.as_ref(),
+    );
+    json_response(StatusCode::OK, &json!({"projects": candidates}))
 }
 
 fn adapter_error(error: &anyhow::Error) -> HttpResponse {

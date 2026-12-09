@@ -102,6 +102,7 @@ fn start_with_env(
         .env_remove("TASK_SERVER_URL")
         .env_remove("DATA_DIR")
         .env_remove("XDG_DATA_HOME")
+        .env_remove("PROJECTS_DIR")
         .env("PORT", port.to_string())
         .env("AGENT_TALK_HTTP_ADDR", "invalid-legacy-address")
         .stdout(Stdio::null())
@@ -2771,4 +2772,91 @@ fn messages_endpoint_retries_agent_not_ready_and_falls_back_on_blocked() {
         "falls back to input when blocked after agent_not_ready: {reply}"
     );
     assert_eq!(reply, json!({"status": "submitted", "via": "input"}));
+}
+
+#[test]
+fn projects_endpoint_aggregates_local_repos_panes_presets_and_task_server() {
+    use std::sync::atomic::Ordering;
+
+    let (mock_port, running, server_thread) = spawn_mock_task_server();
+    let home = tempfile::tempdir().expect("create isolated HOME");
+    let projects_root = home.path().join("projects");
+    let talkd_main = projects_root.join("sunny-side/agent-talkd/main");
+    let home_server = projects_root.join("sunny-side/home-server");
+    std::fs::create_dir_all(projects_root.join("sunny-side/agent-talkd/.bare"))
+        .expect("create .bare dir");
+    std::fs::create_dir_all(&talkd_main).expect("create bare worktree main");
+    std::fs::write(talkd_main.join(".git"), "gitdir: ../.bare/worktrees/main\n")
+        .expect("write worktree .git");
+    std::fs::create_dir_all(home_server.join(".git")).expect("create standard repo .git");
+
+    let row = json!({
+        "pane_id": "w1:p2",
+        "terminal_id": "terminal-1",
+        "workspace_id": "w1",
+        "tab_id": "w1:t1",
+        "name": "agent-talkd",
+        "cwd": talkd_main.to_str().expect("UTF-8 path"),
+        "agent": "agy",
+        "agent_status": "idle"
+    });
+    let fixture = support::HerdrFixture::new(&row);
+    let task_url = format!("http://127.0.0.1:{mock_port}/mcp");
+    let (_process, port) = start_with_env(&fixture, home.path(), &[("TASK_SERVER_URL", &task_url)]);
+
+    // Add a custom preset pointing at a non-repo directory.
+    let (status, _) = request(
+        port,
+        "POST",
+        "/api/presets",
+        Some(&json!({
+            "name": "Ops",
+            "kind": "codex",
+            "cwd": "/srv/ops"
+        })),
+        "",
+    );
+    assert_eq!(status, 201, "preset created");
+
+    let (status, body) = request(port, "GET", "/api/projects", None, "");
+    assert_eq!(status, 200, "GET /api/projects succeeds: {body}");
+    let projects = body["projects"].as_array().expect("projects array");
+
+    let talkd = projects
+        .iter()
+        .find(|item| item["project"] == "sunny-side/agent-talkd")
+        .expect("agent-talkd candidate");
+    assert_eq!(talkd["name"], "agent-talkd", "short name");
+    assert_eq!(
+        talkd["cwd"],
+        talkd_main.to_str().expect("UTF-8 path"),
+        "resolved bare main worktree cwd"
+    );
+    assert_eq!(talkd["active_panes"], 1, "active pane count");
+    assert_eq!(talkd["ready_tasks"], 1, "runnable ready task count");
+    assert_eq!(
+        talkd["sources"],
+        json!(["local", "task_server", "pane"]),
+        "deduplicated sources"
+    );
+
+    let srv = projects
+        .iter()
+        .find(|item| item["cwd"] == "/srv/ops")
+        .expect("preset candidate");
+    assert_eq!(srv["name"], "ops", "preset short name");
+    assert_eq!(srv["sources"], json!(["preset"]), "preset source");
+
+    let hs = projects
+        .iter()
+        .find(|item| item["project"] == "sunny-side/home-server")
+        .expect("home-server candidate");
+    assert_eq!(
+        hs["cwd"],
+        home_server.to_str().expect("UTF-8 path"),
+        "standard repo cwd"
+    );
+
+    running.store(false, Ordering::SeqCst);
+    server_thread.join().expect("mock task-server stopped");
 }

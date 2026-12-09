@@ -108,6 +108,28 @@ beforeEach(() => {
       if (path === "/api/kinds") {
         return Response.json({ kinds: ["agy", "codex", "claude"] });
       }
+      if (path === "/api/projects") {
+        return Response.json({
+          projects: [
+            {
+              name: "agent-talkd",
+              project: "sunny-side/agent-talkd",
+              cwd: "/work/agent-talkd",
+              sources: ["local", "pane"],
+              active_panes: 1,
+              ready_tasks: 1,
+            },
+            {
+              name: "moca",
+              project: "sunny-side/moca",
+              cwd: "/work/moca",
+              sources: ["local", "pane"],
+              active_panes: 1,
+              ready_tasks: 0,
+            },
+          ],
+        });
+      }
       if (path.startsWith("/api/conversation")) {
         const params = new URL(path, "http://localhost").searchParams;
         return Response.json({
@@ -357,4 +379,27 @@ it("keeps SSE working status consistent across list, detail, and filter counts w
     expect(screen.getByRole("button", { name: /出番\s*1/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /稼働\s*0/ })).toBeTruthy();
   });
+});
+
+it("defaults to existing workspace tab from both PC n-key and mobile list launch entries", async () => {
+  const pc = render(App);
+  await screen.findByRole("heading", { name: "moca" });
+
+  await fireEvent.keyDown(window, { key: "n" });
+  await screen.findByRole("dialog", { name: "新しい agent を起動" });
+  expect((screen.getByLabelText("置き場所") as HTMLSelectElement).value).toBe(
+    "tab:w1",
+  );
+  pc.unmount();
+
+  stubMedia(false);
+  window.history.replaceState(null, "", "/");
+  render(App);
+  await screen.findByText("moca");
+
+  await fireEvent.click(screen.getByRole("button", { name: /起動/ }));
+  await screen.findByRole("dialog", { name: "新しい agent を起動" });
+  expect((screen.getByLabelText("置き場所") as HTMLSelectElement).value).toBe(
+    "tab:w1",
+  );
 });

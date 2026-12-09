@@ -1,5 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fetchOverview, fetchConversation, sendMessage } from "./api";
+import {
+  fetchConversation,
+  fetchOverview,
+  fetchProjects,
+  sendMessage,
+} from "./api";
 afterEach(() => vi.unstubAllGlobals());
 it("loads registered remote targets", async () => {
   const agent = {
@@ -84,4 +89,21 @@ it("encodes opaque paging cursors with the selected session", async () => {
       "before",
     ),
   ).toBe("opaque:/+?");
+});
+
+it("loads project candidates from /api/projects", async () => {
+  const projects = [
+    {
+      name: "agent-talkd",
+      project: "sunny-side/agent-talkd",
+      cwd: "/home/u/projects/sunny-side/agent-talkd/main",
+      sources: ["local", "task_server"],
+      active_panes: 1,
+      ready_tasks: 2,
+    },
+  ];
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ projects }));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await fetchProjects()).toEqual(projects);
+  expect(fetcher.mock.calls[0][0]).toBe("/api/projects");
 });

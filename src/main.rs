@@ -5,6 +5,7 @@ mod events;
 mod herdr;
 mod history;
 mod images;
+mod projects;
 mod store;
 mod tasks;
 mod terminal_ws;
