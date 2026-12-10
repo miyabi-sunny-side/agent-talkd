@@ -1,5 +1,5 @@
-// テーマ3択 (墨 dark / 生成り light / システム追従) の保存と適用
-// (DESIGN.md §4)。
+// テーマ3択 (Sumi dark / Yuki light / システム追従) の保存と適用
+// (DESIGN.md)。
 //
 // - localStorage key は `agent-talkd:theme`。"system" も明示保存する。
 // - 明示選択時は `<html data-theme="dark|light">`、system 時は属性を外して

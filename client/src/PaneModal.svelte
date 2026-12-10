@@ -147,27 +147,27 @@
   .confirm-close-box {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: var(--sp-3);
   }
   .confirm-warning {
     margin: 0;
-    font-size: 13.5px;
+    font-size: var(--fs-body);
     line-height: 1.5;
   }
   .confirm-warning code {
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: var(--fs-caption);
     color: var(--muted);
   }
   .confirm-note {
     margin: 0;
-    font-size: 12.5px;
+    font-size: var(--fs-body-sm);
     color: var(--danger);
   }
   .confirm-actions {
     display: flex;
-    gap: 8px;
+    gap: var(--sp-2);
     justify-content: flex-end;
-    margin-top: 4px;
+    margin-top: var(--sp-1);
   }
 </style>

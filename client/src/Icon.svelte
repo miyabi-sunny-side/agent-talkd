@@ -121,8 +121,8 @@
 <style>
   .icon {
     display: block;
-    width: 1.15em;
-    height: 1.15em;
+    width: 1.2em;
+    height: 1.2em;
     flex-shrink: 0;
   }
 </style>

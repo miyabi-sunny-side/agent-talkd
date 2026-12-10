@@ -109,7 +109,7 @@
           >ready タスク ({agent.tasks?.ready_count ??
             readyTasks.length}件)</strong
         >
-        <button type="button" class="btn sm primary" onclick={insertAllBound}>
+        <button type="button" class="btn sm" onclick={insertAllBound}>
           全タスク完走を投入
         </button>
       </div>
@@ -242,19 +242,19 @@
   .ready-box {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    margin-bottom: 14px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    gap: var(--sp-2);
+    padding: 10px var(--sp-3);
+    margin-bottom: var(--sp-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     background: var(--surface);
   }
   .ready-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
+    gap: var(--sp-2);
+    font-size: var(--fs-label);
   }
   .ready-list {
     list-style: none;
@@ -268,9 +268,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: var(--sp-2);
     padding-top: 6px;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--border-subtle);
   }
   .ready-info {
     display: flex;
@@ -279,47 +279,54 @@
     min-width: 0;
   }
   .ready-title {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: var(--fs-body-sm);
+    font-weight: 500;
   }
   .ready-id {
-    font-size: 10.5px;
+    font-size: var(--fs-caption);
     color: var(--muted);
   }
   .target-toggle {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: var(--sp-2);
   }
   .field-label {
-    font-size: 12px;
-    font-weight: 700;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     color: var(--muted);
   }
   .suggest-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 6px;
   }
   .vchip {
-    padding: 4px 8px;
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    background: var(--surface);
-    color: var(--on-surface-sub);
+    padding: 4px 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface);
+    color: var(--on-surface);
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: var(--fs-caption);
     cursor: pointer;
   }
+  .vchip:hover {
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
   .vchip.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--on-accent);
+    background-color: var(--surface);
+    background-image: linear-gradient(
+      var(--primary-subtle),
+      var(--primary-subtle)
+    );
+    border-color: var(--primary);
+    color: var(--primary);
   }
   .hint-note {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--fs-caption);
     color: var(--muted);
   }
 </style>

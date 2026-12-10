@@ -80,16 +80,18 @@
       );
     }}
   >
-    <label
-      >workspace の名前<input
+    <label class="field"
+      ><span>workspace の名前</span><input
         bind:value={label}
         data-autofocus
         autocomplete="off"
       /></label
     >
-    <button type="submit" class="quiet-button" disabled={busy || !label.trim()}
-      >保存</button
-    >
+    <div class="form-actions">
+      <button type="submit" class="btn" disabled={busy || !label.trim()}
+        >保存</button
+      >
+    </div>
   </form>
   {#each tabs as tab (tab.id)}
     <form
@@ -107,17 +109,19 @@
         );
       }}
     >
-      <label
-        >タブ {tab.id.split(":t")[1]} の名前<input
+      <label class="field"
+        ><span>タブ {tab.id.split(":t")[1]} の名前</span><input
           bind:value={tabLabels[tab.id]}
           autocomplete="off"
         /></label
       >
-      <button
-        type="submit"
-        class="quiet-button"
-        disabled={busy || !(tabLabels[tab.id] ?? "").trim()}>保存</button
-      >
+      <div class="form-actions">
+        <button
+          type="submit"
+          class="btn"
+          disabled={busy || !(tabLabels[tab.id] ?? "").trim()}>保存</button
+        >
+      </div>
     </form>
   {/each}
   <output class="manage-saved" aria-live="polite">{saved}</output>
@@ -126,11 +130,8 @@
     <p>
       この workspace の pane {panes.length} 個をすべて閉じます。中の処理は終わり、元に戻せません。
     </p>
-    <button
-      type="button"
-      class="danger-button"
-      disabled={busy}
-      onclick={closeIt}>workspace を閉じる</button
+    <button type="button" class="btn danger" disabled={busy} onclick={closeIt}
+      >workspace を閉じる</button
     >
   </div>
 </Modal>

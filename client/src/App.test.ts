@@ -403,3 +403,16 @@ it("defaults to existing workspace tab from both PC n-key and mobile list launch
     "tab:w1",
   );
 });
+
+it("keeps PC topbar free of duplicate status pills and limits Primary buttons to at most one", async () => {
+  const { container } = render(App);
+  await screen.findByRole("heading", { name: "moca" });
+
+  // No duplicate status summary group in PC header.
+  expect(screen.queryByRole("group", { name: "状態サマリー" })).toBeNull();
+
+  // Only the composer 送信 button should have the primary class on PC.
+  const primaries = container.querySelectorAll(".btn.primary");
+  expect(primaries).toHaveLength(1);
+  expect(primaries[0]?.textContent?.trim()).toBe("送信");
+});

@@ -126,4 +126,27 @@ describe("PaneList safety and prioritization", () => {
     expect(items[1]!.textContent).toContain("agent-talk");
     expect(items[2]!.textContent).toContain("video-desk");
   });
+
+  it("uses danger style for blocked OK (Enter) on desktop and primary only on first blocked card on mobile", () => {
+    const desktop = render(PaneList, {
+      overview,
+      compact: false,
+      onselect: vi.fn(),
+      onapprove: vi.fn(),
+    });
+    const desktopOk = desktop.getByRole("button", { name: "OK (Enter)" });
+    expect(desktopOk.classList.contains("danger")).toBe(true);
+    expect(desktopOk.classList.contains("primary")).toBe(false);
+    desktop.unmount();
+
+    const mobile = render(PaneList, {
+      overview,
+      groupMode: "priority",
+      compact: true,
+      onselect: vi.fn(),
+      onapprove: vi.fn(),
+    });
+    const mobileOk = mobile.getByRole("button", { name: "OK (Enter)" });
+    expect(mobileOk.classList.contains("primary")).toBe(true);
+  });
 });

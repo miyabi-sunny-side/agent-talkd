@@ -659,12 +659,12 @@
 />
 
 <div class="detail-pane" bind:this={detailEl}>
-  <header class="detail-head">
+  <header class="detail-head" class:mobile={!isDesktop}>
     <div class="detail-head-left">
       {#if !isDesktop && onback}
         <button
           type="button"
-          class="icon-btn-head"
+          class="icon-btn"
           aria-label="一覧へ戻る"
           onclick={onback}
         >
@@ -679,15 +679,23 @@
           aria-label={`${agent.name} — pane を切り替え`}
           onclick={onopenswitcher}
         >
-          <span class={`status-dot ${tone}`}></span>
+          {#if tone === "sub"}
+            <span class="status-spinner" aria-hidden="true"></span>
+          {:else}
+            <span class={`status-dot ${tone}`} aria-hidden="true"></span>
+          {/if}
           <strong class="detail-title">{agent.name}</strong>
           <Icon name="chevron-down" />
         </button>
       {:else}
-        <span class={`status-dot ${tone}`}></span>
+        {#if tone === "sub"}
+          <span class="status-spinner" aria-hidden="true"></span>
+        {:else}
+          <span class={`status-dot ${tone}`} aria-hidden="true"></span>
+        {/if}
         <h1 class="detail-title" title={agent.cwd}>{agent.name}</h1>
         {#if agent.workspace}
-          <span class="pill pill-muted">{agent.workspace}</span>
+          <span class="detail-ws">{agent.workspace}</span>
         {/if}
       {/if}
 
@@ -702,7 +710,7 @@
       {#if isDesktop && agent.tasks?.linked && agent.tasks.ready_count != null}
         <button
           type="button"
-          class="pill pill-accent mono pill-btn"
+          class="pill pill-muted mono pill-btn"
           onclick={() => onopenbinding?.()}
         >
           ready {agent.tasks.ready_count}件
@@ -712,11 +720,10 @@
 
     <div class="detail-head-right">
       {#if isDesktop}
-        <div class="seg-group" role="tablist" aria-label="表示切替">
+        <div class="tabs detail-tabs" role="tablist" aria-label="表示切替">
           <button
             type="button"
-            class="seg"
-            class:active={view === "conversation"}
+            class="tab"
             role="tab"
             aria-selected={view === "conversation"}
             onclick={() => switchView("conversation")}
@@ -725,13 +732,12 @@
           </button>
           <button
             type="button"
-            class="seg"
-            class:active={view === "terminal"}
+            class="tab"
             role="tab"
             aria-selected={view === "terminal"}
             onclick={() => switchView("terminal")}
           >
-            端末
+            生端末
           </button>
         </div>
       {:else}
@@ -743,7 +749,7 @@
             switchView(view === "conversation" ? "terminal" : "conversation")}
         >
           <Icon name={view === "conversation" ? "terminal" : "chat"} />
-          {view === "conversation" ? "端末" : "会話"}
+          {view === "conversation" ? "生端末" : "会話"}
         </button>
       {/if}
 
@@ -751,7 +757,7 @@
         <button
           bind:this={menuButton}
           type="button"
-          class="icon-btn-head"
+          class="icon-btn"
           aria-label="pane メニュー"
           aria-haspopup="menu"
           aria-expanded={menuOpen}
@@ -849,9 +855,19 @@
 
   {#if !isDesktop && (prevAgentName || nextAgentName)}
     <div class="swipe-hint" aria-hidden="true">
-      <span>{prevAgentName ? `‹ ${prevAgentName}` : ""}</span>
-      <span>左右スワイプで切替</span>
-      <span>{nextAgentName ? `${nextAgentName} ›` : ""}</span>
+      <span class="swipe-side">
+        {#if prevAgentName}
+          <Icon name="back" />
+          <span class="swipe-name">{prevAgentName}</span>
+        {/if}
+      </span>
+      <span class="swipe-center">スワイプ切替</span>
+      <span class="swipe-side swipe-side-right">
+        {#if nextAgentName}
+          <span class="swipe-name">{nextAgentName}</span>
+          <Icon name="chevron-right" />
+        {/if}
+      </span>
     </div>
   {/if}
 
@@ -866,7 +882,7 @@
       <div class="blocked-banner-actions">
         <button
           type="button"
-          class="btn sm primary"
+          class="btn sm danger"
           disabled={approving}
           onclick={approveEnter}
         >
@@ -1001,7 +1017,7 @@
 
           {#if !loaded && !historyError}
             <div class="panel-state" aria-busy="true">
-              <span class="brush-loader"></span>
+              <span class="spinner" aria-hidden="true"></span>
               <p>直近の会話を読み込んでいます</p>
             </div>
           {:else if loaded && messages.length === 0}
@@ -1100,7 +1116,7 @@
           {#if onopensnippets}
             <button
               type="button"
-              class="snip-chip accent"
+              class="snip-chip"
               onclick={() => onopensnippets("pick")}
             >
               <Icon name="snippet" /> 一覧・変数挿入
@@ -1244,19 +1260,24 @@
   }
   .detail-head {
     display: flex;
-    height: 46px;
+    height: var(--subheader-h);
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 0 10px 0 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-raised);
+    gap: var(--sp-2);
+    padding: 0 var(--sp-2) 0 var(--sp-4);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface);
     flex-shrink: 0;
+  }
+  .detail-head.mobile {
+    height: var(--header-h);
+    padding: 0 var(--sp-2);
+    background: var(--surface-subtle);
   }
   .detail-head-left {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: var(--sp-2);
     min-width: 0;
     flex: 1;
     overflow: hidden;
@@ -1264,16 +1285,34 @@
   .detail-head-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--sp-2);
     flex-shrink: 0;
+    height: 100%;
+  }
+  .detail-tabs {
+    height: 100%;
+    align-items: stretch;
+  }
+  .detail-tabs .tab {
+    min-height: 0;
+    height: 100%;
+    padding: 0 var(--sp-3);
   }
   .detail-title {
     margin: 0;
-    font-size: 14.5px;
-    font-weight: 700;
+    font-size: var(--fs-h2);
+    font-weight: 600;
+    line-height: 1.35;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .detail-ws {
+    font-size: var(--fs-caption);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .mobile-switcher-btn {
     display: inline-flex;
@@ -1282,53 +1321,63 @@
     min-height: 36px;
     padding: 0 6px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     color: var(--on-surface);
     background: transparent;
     cursor: pointer;
     min-width: 0;
   }
   .mobile-switcher-btn:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
-  .icon-btn-head {
-    display: grid;
-    width: 36px;
-    height: 36px;
-    place-items: center;
-    padding: 0;
-    border: 0;
-    border-radius: 8px;
-    color: var(--on-surface);
-    background: transparent;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-  .icon-btn-head:hover {
-    background: var(--surface-hover);
-    color: var(--accent);
+  .mobile-switcher-btn:active {
+    background: var(--active);
   }
   .pill-btn {
     cursor: pointer;
+  }
+  .pill-btn:hover {
+    background-image: linear-gradient(var(--hover), var(--hover));
+    color: var(--on-surface);
   }
   .swipe-hint {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 4px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-subtle);
-    font-size: 10.5px;
+    gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface);
+    font-size: var(--fs-caption);
+    line-height: 1.3;
     color: var(--muted);
+    flex-shrink: 0;
+  }
+  .swipe-side {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .swipe-side-right {
+    justify-content: flex-end;
+  }
+  .swipe-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .swipe-center {
     flex-shrink: 0;
   }
   .blocked-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--danger-border);
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 1px solid var(--danger);
     background: var(--danger-subtle);
     flex-shrink: 0;
     flex-wrap: wrap;
@@ -1336,17 +1385,18 @@
   .blocked-banner-text {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--sp-2);
     min-width: 0;
     flex: 1;
-    font-size: 12.5px;
+    font-size: var(--fs-body-sm);
   }
   .blocked-banner-text strong {
     color: var(--danger);
+    font-weight: 600;
     flex-shrink: 0;
   }
   .blocked-banner-text span {
-    font-size: 11.5px;
+    font-size: var(--fs-caption);
     color: var(--on-surface);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1354,33 +1404,33 @@
   }
   .blocked-banner-actions {
     display: flex;
-    gap: 6px;
+    gap: var(--sp-2);
     flex-shrink: 0;
   }
   .stream-status-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 5px 14px;
-    border-bottom: 1px solid var(--border);
+    gap: var(--sp-2);
+    padding: 6px var(--sp-4);
+    border-bottom: 1px solid var(--border-subtle);
     background: var(--surface-subtle);
-    font-size: 11.5px;
+    font-size: var(--fs-body-sm);
     color: var(--muted);
     flex-shrink: 0;
   }
   .stream-status-btns {
     display: flex;
-    gap: 6px;
+    gap: var(--sp-2);
     flex-shrink: 0;
   }
   .stream-inner {
-    width: min(920px, 100%);
+    width: min(880px, 100%);
     margin: 0 auto;
   }
   .stream-meta-line {
-    margin-bottom: 8px;
-    font-size: 11px;
+    margin-bottom: var(--sp-2);
+    font-size: var(--fs-caption);
     color: var(--muted);
     overflow-wrap: anywhere;
   }
@@ -1388,48 +1438,49 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: var(--sp-2);
     flex-wrap: wrap;
   }
   .terminal-availability {
-    margin: 8px 12px 0;
+    margin: var(--sp-2) var(--sp-3) 0;
     flex-shrink: 0;
   }
   .user-text {
-    margin: 8px 0 0;
-    font-size: 13px;
-    line-height: 1.65;
+    margin: var(--sp-2) 0 0;
+    font-size: var(--fs-body);
+    line-height: 1.6;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .tool-calls-box {
-    margin-top: 8px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--surface-subtle);
-    padding: 5px 9px;
-    font-size: 11px;
+    margin-top: var(--sp-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
+    padding: 6px 10px;
+    font-size: var(--fs-caption);
   }
   .tool-calls-box summary {
     cursor: pointer;
     color: var(--muted);
-    font-weight: 600;
+    font-weight: 500;
   }
   .tool-calls-list {
     margin: 6px 0 2px;
     padding-left: 16px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    color: var(--on-surface-sub);
+    gap: var(--sp-1);
+    color: var(--on-surface);
   }
   .cockpit-composer {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-    border-top: 1px solid var(--border);
-    background: var(--surface-raised);
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3)
+      calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
     flex-shrink: 0;
   }
   .composer-snippet-bar {
@@ -1443,41 +1494,38 @@
     display: none;
   }
   .snippet-bar-label {
-    font-size: 10.5px;
-    font-weight: 700;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     color: var(--muted);
     white-space: nowrap;
   }
   .snip-chip {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 27px;
-    padding: 0 9px;
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    background: var(--surface);
+    gap: var(--sp-1);
+    min-height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-raised);
     color: var(--on-surface);
-    font-size: 11.5px;
-    font-weight: 600;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
   }
   .snip-chip:hover {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
+    background-image: linear-gradient(var(--hover), var(--hover));
   }
-  .snip-chip.accent {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
-    color: var(--accent);
+  .snip-chip:active {
+    background-image: linear-gradient(var(--active), var(--active));
   }
   .composer-status-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 11.5px;
+    gap: var(--sp-2);
+    font-size: var(--fs-body-sm);
   }
   .status-msg {
     color: var(--muted);
@@ -1491,78 +1539,86 @@
   .composer-row {
     display: flex;
     align-items: flex-end;
-    gap: 6px;
+    gap: var(--sp-2);
   }
   .snippet-mobile-btn {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
-    color: var(--accent);
-    min-height: 38px;
+    min-height: 36px;
   }
   .icon-btn-compose {
-    display: grid;
-    width: 38px;
-    height: 38px;
-    place-items: center;
+    display: inline-flex;
+    width: 36px;
+    height: 36px;
+    align-items: center;
+    justify-content: center;
     padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    color: var(--on-surface-sub);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-raised);
+    color: var(--on-surface);
     cursor: pointer;
     flex-shrink: 0;
   }
   .icon-btn-compose:hover:not(:disabled) {
-    border-color: var(--accent);
-    color: var(--accent);
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
+  .icon-btn-compose:active:not(:disabled) {
+    background-image: linear-gradient(var(--active), var(--active));
   }
   .icon-btn-compose:disabled {
-    opacity: 0.45;
+    opacity: 0.5;
+    border-style: dashed;
     cursor: not-allowed;
   }
   .composer-textarea {
     flex: 1;
     min-width: 0;
-    min-height: 38px;
+    min-height: 36px;
     max-height: 140px;
-    padding: 8px 11px;
-    border: 1px solid var(--border-strong);
-    border-radius: 9px;
-    background: var(--surface);
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
     color: var(--on-surface);
-    font-size: 13px;
+    font-size: var(--fs-body);
     line-height: 1.45;
     resize: vertical;
   }
+  .composer-textarea:focus-visible {
+    border-color: var(--primary);
+  }
   .send-btn {
-    min-height: 38px;
-    padding: 0 15px;
+    min-height: 36px;
+    padding: var(--sp-2) var(--sp-4);
     flex-shrink: 0;
   }
   @media (max-width: 640px) {
     .cockpit-composer {
-      padding: 7px 8px calc(9px + env(safe-area-inset-bottom, 0px));
+      padding: var(--sp-2) var(--sp-2)
+        calc(var(--sp-2) + env(safe-area-inset-bottom, 0px));
     }
     .composer-row {
-      gap: 5px;
+      gap: 6px;
     }
     .snippet-mobile-btn {
-      padding: 0 8px;
+      padding: 0 var(--sp-2);
       min-height: 36px;
     }
     .icon-btn-compose {
-      width: 34px;
+      width: 36px;
       height: 36px;
     }
     .composer-textarea {
       min-height: 36px;
       height: 36px;
-      padding: 7px 9px;
+      padding: 8px 10px;
+      font-size: var(--fs-body-sm);
+      line-height: 1.35;
+      overflow-y: hidden;
       resize: none;
     }
     .send-btn {
       min-height: 36px;
-      padding: 0 12px;
+      padding: 0 var(--sp-3);
     }
   }
   @media (max-width: 360px) {
@@ -1571,17 +1627,20 @@
       display: none;
     }
     .snippet-mobile-btn {
-      width: 34px;
+      width: 36px;
       padding: 0;
     }
   }
   .menu-divider {
-    margin: 4px 0;
+    margin: var(--sp-1) 0;
     border: 0;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--border-subtle);
   }
   .menu-item.danger {
     color: var(--danger);
+  }
+  .menu-item.danger:hover {
+    background: var(--danger-subtle);
   }
   .sr-only {
     position: absolute;

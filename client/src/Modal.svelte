@@ -19,8 +19,14 @@
   let dialog = $state<HTMLElement | undefined>();
 
   $effect(() => {
+    const opener = document.activeElement as HTMLElement | null;
     const autofocus = dialog?.querySelector<HTMLElement>("[data-autofocus]");
     (autofocus ?? dialog)?.focus();
+    return () => {
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
   });
 
   function onkeydown(event: KeyboardEvent) {
@@ -96,14 +102,14 @@
     left: 50%;
     z-index: 41;
     width: min(400px, calc(100vw - 24px));
-    max-height: 85dvh;
-    padding: 16px;
+    max-height: 80dvh;
+    padding: var(--sp-4);
     overflow-y: auto;
-    border: 1px solid var(--border-strong);
-    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
     background: var(--surface-raised);
     color: var(--on-surface);
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.32);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
     transform: translate(-50%, -50%);
   }
   .modal.wide {
@@ -114,47 +120,30 @@
     bottom: 0;
     left: 50%;
     width: min(600px, 100vw);
-    max-height: 84dvh;
-    border-radius: 18px 18px 0 0;
+    max-height: 80dvh;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
     border-bottom: 0;
-    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
   }
   .sheet-handle {
-    width: 38px;
+    width: 36px;
     height: 4px;
-    margin: -4px auto 10px;
-    border-radius: 999px;
-    background: var(--border-strong);
+    margin: -4px auto var(--sp-2);
+    border-radius: var(--radius-full);
+    background: var(--border-control);
   }
   .modal-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 12px;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
   }
   .modal-head h2 {
     margin: 0;
-    font-size: 15px;
-    font-weight: 700;
-    line-height: 1.3;
-    letter-spacing: 0.01em;
-  }
-  .icon-btn {
-    display: grid;
-    width: 36px;
-    height: 36px;
-    place-items: center;
-    padding: 0;
-    border: 0;
-    border-radius: 8px;
-    color: var(--muted);
-    background: transparent;
-    cursor: pointer;
-  }
-  .icon-btn:hover {
-    color: var(--on-surface);
-    background: var(--surface-hover);
+    font-size: var(--fs-h2);
+    font-weight: 600;
+    line-height: 1.35;
   }
 </style>

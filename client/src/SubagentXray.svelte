@@ -54,11 +54,11 @@
   <section class="xray-region" aria-label="サブエージェント稼働状況">
     <div class="xray-summary-bar">
       <span class="xray-title">
-        <span
-          class="status-dot"
-          class:sub={running.length > 0}
-          class:done={running.length === 0}
-        ></span>
+        {#if running.length > 0}
+          <span class="status-spinner" aria-hidden="true"></span>
+        {:else}
+          <span class="status-dot done" aria-hidden="true"></span>
+        {/if}
         サブエージェント
       </span>
       <span class="mono xray-counts">
@@ -86,13 +86,17 @@
             onclick={() => toggleCard(item.conversation_id, open)}
           >
             <span class="xray-head-left">
-              <span
-                class="status-dot"
-                class:sub={item.status === "running"}
-                class:done={item.status === "done"}
-                class:danger={item.status === "error"}
-              ></span>
-              <strong class="xray-role">↳ {item.role || "Subagent"}</strong>
+              {#if item.status === "running"}
+                <span class="status-spinner" aria-hidden="true"></span>
+              {:else}
+                <span
+                  class="status-dot"
+                  class:done={item.status === "done"}
+                  class:danger={item.status === "error"}
+                  aria-hidden="true"
+                ></span>
+              {/if}
+              <strong class="xray-role">{item.role || "Subagent"}</strong>
               <span
                 class="pill"
                 class:pill-sub={item.status === "running"}
@@ -142,18 +146,17 @@
   .xray-region {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-bottom: 12px;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
   }
   .xray-summary-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    font-size: 11px;
-    font-weight: 700;
+    gap: var(--sp-2);
+    font-size: var(--fs-caption);
+    font-weight: 600;
     color: var(--muted);
-    letter-spacing: 0.04em;
   }
   .xray-title {
     display: inline-flex;
@@ -161,27 +164,25 @@
     gap: 6px;
   }
   .xray-counts {
-    font-size: 11px;
+    font-size: var(--fs-caption);
   }
   .xray-list {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--sp-2);
   }
   .xray-card {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--done);
-    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--success);
+    border-radius: var(--radius-md);
     background: var(--surface-raised);
     overflow: hidden;
   }
   .xray-card.running {
-    border-color: var(--sub-border);
-    border-left-color: var(--sub);
-    background: var(--sub-surface);
+    border-left-color: var(--primary);
   }
   .xray-card.error {
-    border-color: var(--danger-border);
+    border-color: var(--danger);
     border-left-color: var(--danger);
     background: var(--danger-subtle);
   }
@@ -191,8 +192,8 @@
     min-height: 40px;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
     border: 0;
     color: var(--on-surface);
     background: transparent;
@@ -200,57 +201,54 @@
     cursor: pointer;
   }
   .xray-head:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
+  }
+  .xray-head:active {
+    background: var(--active);
   }
   .xray-head-left {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: var(--sp-2);
     min-width: 0;
     flex-wrap: wrap;
   }
   .xray-role {
-    font-size: 13px;
-    font-weight: 700;
-  }
-  .xray-card.running .xray-role {
-    color: var(--sub);
+    font-size: var(--fs-label);
+    font-weight: 500;
   }
   .xray-head-right {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--sp-2);
     color: var(--muted);
     flex-shrink: 0;
   }
   .xray-meta {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--muted);
-  }
-  .xray-card.running .xray-meta {
-    color: var(--sub);
   }
   .xray-body {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 0 12px 10px;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-3) 10px;
   }
   .xray-tool {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 7px 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--terminal-bg);
-    color: var(--terminal-fg);
-    font-size: 11.5px;
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
+    color: var(--on-surface);
+    font-size: var(--fs-caption);
     overflow-x: auto;
   }
   .xray-tool-label {
-    font-size: 10px;
-    color: #9ba8b8;
+    font-size: var(--fs-caption);
+    color: var(--muted);
   }
   .xray-tool code {
     white-space: pre-wrap;
@@ -258,15 +256,15 @@
   }
   .xray-text {
     margin: 0;
-    font-size: 12.5px;
+    font-size: var(--fs-body-sm);
     line-height: 1.5;
-    color: var(--on-surface-sub);
+    color: var(--muted);
     overflow-wrap: anywhere;
   }
   .xray-collapsed-line {
     margin: 0;
-    padding: 0 12px 8px;
-    font-size: 12px;
+    padding: 0 var(--sp-3) var(--sp-2);
+    font-size: var(--fs-caption);
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;

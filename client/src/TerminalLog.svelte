@@ -167,7 +167,7 @@
   {@render children?.()}
   {#if log}
     {#if log.start > 0}<button
-        class="quiet-button history-page"
+        class="btn sm history-page"
         disabled={paging || !canRead}
         onclick={older}>前の出力</button
       >{:else}<p class="conversation-cwd">端末の出力の先頭です。</p>{/if}
@@ -179,7 +179,7 @@
             class="rule">{row}</span
           >{:else}{row}{#if index + 1 < shown.length && !isRule(shown[index + 1]!)}{"\n"}{/if}{/if}{/each}</pre>
   {:else if !failure}<div class="panel-state" aria-busy="true">
-      <span class="brush-loader"></span>
+      <span class="spinner" aria-hidden="true"></span>
       <p>端末の出力を読み込んでいます</p>
     </div>{/if}
 </section>

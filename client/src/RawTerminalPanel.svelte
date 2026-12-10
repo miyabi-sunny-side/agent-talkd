@@ -374,7 +374,7 @@
         <button
           type="button"
           class="btn sm"
-          class:btn-work={mode === "control"}
+          class:btn-warning={mode === "control"}
           disabled={switching}
           aria-pressed={mode === "control"}
           onclick={toggleMode}
@@ -481,18 +481,18 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-raised);
+    gap: var(--sp-2);
+    padding: 6px var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
     flex-shrink: 0;
   }
   .term-state {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    font-size: 11.5px;
-    color: var(--on-surface-sub);
+    gap: var(--sp-2);
+    font-size: var(--fs-caption);
+    color: var(--muted);
   }
   .term-actions {
     display: flex;
@@ -500,11 +500,11 @@
     gap: 6px;
   }
   .term-notice {
-    padding: 6px 12px;
-    font-size: 11.5px;
-    color: var(--on-surface-sub);
+    padding: 6px var(--sp-3);
+    font-size: var(--fs-body-sm);
+    color: var(--on-surface);
     background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
   .term-notice.error {
@@ -515,26 +515,26 @@
     flex: 1;
     min-height: 0;
     margin: 0;
-    padding: 10px 12px;
+    padding: 10px var(--sp-3);
     overflow: auto;
     background: var(--terminal-bg);
     color: var(--terminal-fg);
     font-family: var(--mono);
-    font-size: 12px;
-    line-height: 1.4;
+    font-size: var(--fs-caption);
+    line-height: 1.45;
     white-space: pre;
     tab-size: 8;
   }
   .raw-terminal-screen.controlling {
-    box-shadow: inset 0 0 0 2px var(--work);
+    box-shadow: inset 0 0 0 2px var(--warning);
   }
   .extra-keys-bar {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 7px 10px;
-    border-top: 1px solid var(--border);
-    background: var(--surface-raised);
+    padding: var(--sp-2) 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
     flex-shrink: 0;
   }
   .extra-keys-row {
@@ -548,29 +548,38 @@
   }
   .extra-key {
     min-width: 44px;
-    min-height: 34px;
+    min-height: 36px;
     padding: 0 10px;
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    background: var(--surface);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-raised);
     color: var(--on-surface);
     font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
   }
   .extra-key:hover:not(:disabled) {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
+  .extra-key:active:not(:disabled) {
+    background-image: linear-gradient(var(--active), var(--active));
   }
   .extra-key.danger {
     color: var(--danger);
-    border-color: var(--danger-border);
+    border-color: var(--danger);
+    background-color: var(--danger-subtle);
+  }
+  .extra-key.danger:hover:not(:disabled) {
+    background-color: var(--danger);
+    background-image: none;
+    color: var(--on-danger);
   }
   .extra-key:disabled {
-    opacity: 0.45;
+    opacity: 0.5;
+    border-style: dashed;
     cursor: not-allowed;
   }
   .extra-text-form {
@@ -581,14 +590,17 @@
   .extra-text-input {
     flex: 1;
     min-width: 0;
-    height: 34px;
+    height: 36px;
     padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--surface);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
     color: var(--on-surface);
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: var(--fs-body-sm);
+  }
+  .extra-text-input:focus-visible {
+    border-color: var(--primary);
   }
   @media (max-width: 600px) {
     .raw-terminal-screen {

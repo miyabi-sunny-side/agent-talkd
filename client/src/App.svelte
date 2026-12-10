@@ -19,9 +19,9 @@
     adjacentPane,
     filterAgents,
     sortAgentsByPriority,
-    statusCounts,
     type StatusFilter,
   } from "./cockpit";
+  import BrandMark from "./BrandMark.svelte";
   import DetailPane from "./DetailPane.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -71,7 +71,6 @@
   let disposed = false;
 
   const agents = $derived(overview.agents);
-  const counts = $derived(statusCounts(agents));
   const orderedAgents = $derived(sortAgentsByPriority(agents));
   const visibleOrdered = $derived(filterAgents(agents, filter));
 
@@ -351,61 +350,18 @@
           onclick={goHome}
           aria-label="agent talk — ホーム"
         >
-          agent <i>talk</i>
+          <BrandMark />
+          <span>agent talk</span>
         </button>
-
-        <div class="topbar-pills" role="group" aria-label="状態サマリー">
-          {#if counts.blocked > 0}
-            <button
-              type="button"
-              class="pill pill-danger mono pill-btn"
-              onclick={() =>
-                (filter = filter === "blocked" ? "all" : "blocked")}
-            >
-              承認待ち {counts.blocked}
-            </button>
-          {/if}
-          {#if counts.done > 0}
-            <button
-              type="button"
-              class="pill pill-done mono pill-btn"
-              onclick={() => (filter = filter === "done" ? "all" : "done")}
-            >
-              完了 {counts.done}
-            </button>
-          {/if}
-          {#if counts.subagent_running > 0}
-            <button
-              type="button"
-              class="pill pill-sub mono pill-btn"
-              onclick={() =>
-                (filter = filter === "running" ? "all" : "running")}
-            >
-              子稼働 {counts.subagent_running}
-            </button>
-          {/if}
-          <span
-            class="pill pill-muted mono"
-            title={sseLive ? "SSE リアルタイム接続中" : "ポーリング待機"}
-          >
-            <span class="status-dot" class:done={sseLive} class:idle={!sseLive}
-            ></span>
-            {agents.length} pane
-          </span>
-        </div>
       </div>
 
       <div class="topbar-right">
-        <button
-          type="button"
-          class="btn sm primary"
-          onclick={() => (starting = selected)}
-        >
+        <button type="button" class="btn" onclick={() => (starting = selected)}>
           <Icon name="plus" /> 起動
         </button>
         <button
           type="button"
-          class="btn sm quiet"
+          class="btn quiet"
           aria-label="スニペット管理"
           onclick={() => (snippetModal = { mode: "manage" })}
         >
@@ -413,7 +369,7 @@
         </button>
         <button
           type="button"
-          class="icon-btn-top"
+          class="icon-btn"
           aria-label="テーマ設定"
           onclick={() => (themeOpen = true)}
         >
@@ -450,13 +406,13 @@
       <aside class="pc-sidebar" aria-label="pane サイドバー">
         {#if phase === "loading"}
           <div class="state-card" aria-busy="true">
-            <span class="brush-loader"></span>
+            <span class="spinner" aria-hidden="true"></span>
             <p>接続を確かめています</p>
           </div>
         {:else if phase === "error" && agents.length === 0}
           <div class="state-card error" role="alert">
             <p>一覧を読み込めません。{reason}</p>
-            <button type="button" class="btn sm" onclick={refreshOverview}>
+            <button type="button" class="btn primary" onclick={refreshOverview}>
               再試行
             </button>
           </div>
@@ -466,6 +422,7 @@
             selectedPaneId={selected?.pane_id ?? null}
             bind:filter
             bind:groupMode
+            {sseLive}
             {approvingPane}
             onselect={(agent) => selectAgent(agent, true)}
             onapprove={approveBlocked}
@@ -502,7 +459,7 @@
           </div>
         {:else if phase === "loading"}
           <div class="state-card" aria-busy="true">
-            <span class="brush-loader"></span>
+            <span class="spinner" aria-hidden="true"></span>
             <p>pane を読み込んでいます</p>
           </div>
         {:else}
@@ -556,35 +513,35 @@
           <header class="mobile-topbar">
             <button
               type="button"
-              class="icon-btn-top"
+              class="icon-btn"
               aria-label="一覧へ戻る"
               onclick={goHome}
             >
               <Icon name="back" />
             </button>
-            <span class="brand-link">agent <i>talk</i></span>
+            <span class="brand-link"><BrandMark /><span>agent talk</span></span>
             <span></span>
           </header>
           <div class="state-card" aria-busy="true">
-            <span class="brush-loader"></span>
+            <span class="spinner" aria-hidden="true"></span>
             <p>接続を確かめています</p>
           </div>
         {:else if phase === "error"}
           <header class="mobile-topbar">
             <button
               type="button"
-              class="icon-btn-top"
+              class="icon-btn"
               aria-label="一覧へ戻る"
               onclick={goHome}
             >
               <Icon name="back" />
             </button>
-            <span class="brand-link">agent <i>talk</i></span>
+            <span class="brand-link"><BrandMark /><span>agent talk</span></span>
             <span></span>
           </header>
           <div class="state-card error" role="alert">
             <p>一覧を読み込めません。{reason}</p>
-            <button type="button" class="btn" onclick={refreshOverview}>
+            <button type="button" class="btn primary" onclick={refreshOverview}>
               再試行
             </button>
           </div>
@@ -592,13 +549,13 @@
           <header class="mobile-topbar">
             <button
               type="button"
-              class="icon-btn-top"
+              class="icon-btn"
               aria-label="一覧へ戻る"
               onclick={goHome}
             >
               <Icon name="back" />
             </button>
-            <span class="brand-link">agent <i>talk</i></span>
+            <span class="brand-link"><BrandMark /><span>agent talk</span></span>
             <span></span>
           </header>
           <div class="state-card">
@@ -615,20 +572,17 @@
           onclick={goHome}
           aria-label="agent talk"
         >
-          agent <i>talk</i>
+          <BrandMark />
+          <span>agent talk</span>
         </button>
         <div class="topbar-right">
-          <button
-            type="button"
-            class="btn sm primary"
-            onclick={() => (starting = null)}
-          >
+          <button type="button" class="btn" onclick={() => (starting = null)}>
             <Icon name="plus" /> 起動
           </button>
           <div class="menu-wrapper">
             <button
               type="button"
-              class="icon-btn-top"
+              class="icon-btn"
               aria-label="メニュー"
               aria-haspopup="menu"
               aria-expanded={mobileMenuOpen}
@@ -689,7 +643,7 @@
       <main class="mobile-list-main">
         {#if phase === "loading"}
           <div class="state-card" aria-busy="true">
-            <span class="brush-loader"></span>
+            <span class="spinner" aria-hidden="true"></span>
             <p>接続を確かめています</p>
           </div>
         {:else if phase === "ready" && agents.length === 0}
@@ -826,69 +780,47 @@
   .pc-topbar,
   .mobile-topbar {
     display: flex;
-    height: 46px;
+    height: var(--header-h);
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: var(--sp-2);
     padding-inline: var(--chrome-inline-start) var(--chrome-inline-end);
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-raised);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
     flex-shrink: 0;
   }
   .topbar-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: var(--sp-3);
     min-width: 0;
-  }
-  .topbar-pills {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    overflow-x: auto;
   }
   .topbar-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--sp-2);
     flex-shrink: 0;
-  }
-  .icon-btn-top {
-    display: grid;
-    width: 36px;
-    height: 36px;
-    place-items: center;
-    padding: 0;
-    border: 0;
-    border-radius: 8px;
-    color: var(--on-surface);
-    background: transparent;
-    cursor: pointer;
-  }
-  .icon-btn-top:hover {
-    color: var(--accent);
-    background: var(--surface-hover);
   }
   .global-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 6px 14px;
-    border-bottom: 1px solid var(--border);
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
     background: var(--surface-subtle);
-    font-size: 12px;
-    color: var(--on-surface-sub);
+    font-size: var(--fs-body-sm);
+    color: var(--on-surface);
     flex-shrink: 0;
   }
   .global-banner.error {
     color: var(--danger);
     background: var(--danger-subtle);
-    border-bottom-color: var(--danger-border);
+    border-bottom-color: var(--danger);
   }
   .pc-body {
     display: grid;
-    grid-template-columns: 340px minmax(0, 1fr);
+    grid-template-columns: 300px minmax(0, 1fr);
     flex: 1;
     min-height: 0;
   }
@@ -896,8 +828,8 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    border-right: 1px solid var(--border);
-    background: var(--surface-sidebar);
+    border-right: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
   }
   .pc-main,
   .mobile-detail-main,
@@ -916,9 +848,6 @@
     display: flex;
     flex-direction: column;
     max-height: 64dvh;
-    margin: 0 -10px;
-  }
-  .pill-btn {
-    cursor: pointer;
+    margin: 0 calc(var(--sp-2) * -1);
   }
 </style>

@@ -169,12 +169,11 @@
   {onclose}
 >
   <div class="drawer-top">
-    <div class="seg-group" role="tablist" aria-label="スニペット表示切替">
+    <div class="tabs" role="tablist" aria-label="スニペット表示切替">
       {#if oninsert || onsend}
         <button
           type="button"
-          class="seg"
-          class:active={mode === "pick"}
+          class="tab"
           role="tab"
           aria-selected={mode === "pick"}
           onclick={() => (mode = "pick")}
@@ -184,8 +183,7 @@
       {/if}
       <button
         type="button"
-        class="seg"
-        class:active={mode === "manage"}
+        class="tab"
         role="tab"
         aria-selected={mode === "manage"}
         onclick={() => (mode = "manage")}
@@ -428,14 +426,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
   }
   .cat-chips {
     display: flex;
     gap: 6px;
     overflow-x: auto;
-    margin-bottom: 8px;
+    margin-bottom: var(--sp-2);
     padding-bottom: 2px;
   }
   .snippet-list {
@@ -444,33 +443,43 @@
     gap: 6px;
     max-height: 210px;
     overflow-y: auto;
-    margin-bottom: 10px;
+    margin-bottom: var(--sp-3);
   }
   .snippet-card {
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--surface);
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-md);
+    background-color: var(--surface);
     color: var(--on-surface);
     text-align: left;
     cursor: pointer;
   }
+  .snippet-card:hover {
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
   .snippet-card.selected {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
+    border-color: var(--primary);
+    background-color: var(--surface);
+    background-image: linear-gradient(
+      var(--primary-subtle),
+      var(--primary-subtle)
+    );
   }
   .snippet-card-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    font-size: 13px;
+    font-size: var(--fs-label);
+  }
+  .snippet-card-top strong {
+    font-weight: 500;
   }
   .snippet-card-body {
-    font-size: 11.5px;
+    font-size: var(--fs-caption);
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
@@ -479,77 +488,84 @@
   .vars-section {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
   }
   .var-block {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
   .var-label {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--on-surface-sub);
+    font-size: var(--fs-caption);
+    font-weight: 500;
+    color: var(--muted);
   }
   .var-label code {
-    color: var(--accent);
+    color: var(--primary);
   }
   .var-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 6px;
   }
   .vchip {
-    padding: 4px 9px;
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    background: var(--surface);
-    color: var(--on-surface-sub);
+    padding: 4px 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface);
+    color: var(--on-surface);
     font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 600;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     cursor: pointer;
   }
+  .vchip:hover {
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
   .vchip.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--on-accent);
+    background-color: var(--surface);
+    background-image: linear-gradient(
+      var(--primary-subtle),
+      var(--primary-subtle)
+    );
+    border-color: var(--primary);
+    color: var(--primary);
   }
   .var-input {
-    height: 36px;
+    min-height: 36px;
     padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--surface);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
     color: var(--on-surface);
-    font-size: 13px;
+    font-size: var(--fs-body);
   }
   .preview-box {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 9px 11px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--surface);
-    margin-bottom: 12px;
+    gap: var(--sp-1);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--surface-sunken);
+    margin-bottom: var(--sp-3);
   }
   .preview-label {
-    font-size: 10.5px;
-    font-weight: 700;
+    font-size: var(--fs-caption);
+    font-weight: 500;
     color: var(--muted);
   }
   .preview-box p {
     margin: 0;
-    font-size: 12.5px;
+    font-size: var(--fs-body-sm);
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .picker-actions {
     display: flex;
-    gap: 8px;
+    gap: var(--sp-2);
     justify-content: flex-end;
   }
   .picker-actions .btn {
@@ -559,12 +575,12 @@
   .field-row {
     display: grid;
     grid-template-columns: 1fr 96px;
-    gap: 8px;
+    gap: var(--sp-2);
   }
   .detected-vars {
     margin: 0;
-    font-size: 11px;
-    color: var(--accent);
+    font-size: var(--fs-caption);
+    color: var(--primary);
   }
   .manage-list {
     list-style: none;
@@ -578,10 +594,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    gap: var(--sp-2);
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     background: var(--surface);
   }
   .manage-row-info {
@@ -591,10 +607,11 @@
     min-width: 0;
   }
   .manage-row-info strong {
-    font-size: 13px;
+    font-size: var(--fs-label);
+    font-weight: 500;
   }
   .manage-row-sub {
-    font-size: 11.5px;
+    font-size: var(--fs-caption);
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
@@ -602,12 +619,12 @@
   }
   .manage-row-actions {
     display: flex;
-    gap: 4px;
+    gap: var(--sp-1);
     flex-shrink: 0;
   }
   .empty-note {
-    margin: 8px 0;
-    font-size: 12.5px;
+    margin: var(--sp-2) 0;
+    font-size: var(--fs-body-sm);
     color: var(--muted);
   }
 </style>

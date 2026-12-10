@@ -394,11 +394,10 @@
 
 <Modal title="新しい agent を起動" wide {onclose}>
   <div class="start-tabs">
-    <div class="seg-group" role="tablist" aria-label="起動タブ">
+    <div class="tabs" role="tablist" aria-label="起動タブ">
       <button
         type="button"
-        class="seg"
-        class:active={tab === "launch"}
+        class="tab"
         role="tab"
         aria-selected={tab === "launch"}
         onclick={() => (tab = "launch")}
@@ -407,8 +406,7 @@
       </button>
       <button
         type="button"
-        class="seg"
-        class:active={tab === "presets"}
+        class="tab"
         role="tab"
         aria-selected={tab === "presets"}
         onclick={() => (tab = "presets")}
@@ -609,7 +607,7 @@
                     {#if item.ready_tasks > 0 || item.active_panes > 0}
                       <span class="project-option-badges">
                         {#if item.ready_tasks > 0}
-                          <span class="pill pill-accent mono">
+                          <span class="pill pill-primary mono">
                             ready {item.ready_tasks}
                           </span>
                         {/if}
@@ -806,44 +804,52 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
   }
   .launch-section {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: var(--sp-2);
     min-width: 0;
   }
   .custom-cli-section,
   .target-section {
-    padding-top: 9px;
-    border-top: 1px solid var(--border);
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--border-subtle);
   }
   .preset-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
-    gap: 6px;
+    grid-template-columns: repeat(auto-fill, minmax(min(156px, 100%), 1fr));
+    gap: var(--sp-2);
   }
   .preset-card {
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
-    padding: 7px 9px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--surface);
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-md);
+    background-color: var(--surface);
     color: var(--on-surface);
     text-align: left;
     cursor: pointer;
   }
   .preset-card:hover {
-    border-color: var(--border-strong);
+    background-image: linear-gradient(var(--hover), var(--hover));
+  }
+  .preset-card:active {
+    background-image: linear-gradient(var(--active), var(--active));
   }
   .preset-card.selected {
-    border-color: var(--accent);
-    background: var(--accent-subtle);
+    border-color: var(--primary);
+    background-color: var(--surface);
+    background-image: linear-gradient(
+      var(--primary-subtle),
+      var(--primary-subtle)
+    );
   }
   .preset-top {
     display: flex;
@@ -851,9 +857,10 @@
     justify-content: space-between;
     gap: 6px;
     min-width: 0;
-    font-size: 12.5px;
+    font-size: var(--fs-label);
   }
   .preset-top strong {
+    font-weight: 500;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -861,51 +868,52 @@
   }
   .preset-args {
     font-family: var(--mono);
-    font-size: 10.5px;
-    color: var(--accent);
+    font-size: var(--fs-caption);
+    color: var(--primary);
     overflow-wrap: anywhere;
   }
   .preset-sub {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--muted);
   }
 
   .project-picker {
-    padding-top: 9px;
-    border-top: 1px solid var(--border);
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--border-subtle);
   }
   .project-field-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: var(--sp-2);
     min-width: 0;
   }
   .field-label {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--on-surface-sub);
+    font-size: var(--fs-caption);
+    font-weight: 500;
+    color: var(--muted);
   }
   .field-meta {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--muted);
   }
   .combobox-row {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: var(--sp-1);
     min-width: 0;
-    padding: 0 4px 0 0;
-    border: 1px solid var(--border-strong);
-    border-radius: 8px;
-    background: var(--surface);
+    padding: 0 var(--sp-1) 0 0;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-sm);
+    background: var(--surface-sunken);
   }
   .combobox-row:focus-within {
-    outline: 2px solid var(--accent);
+    border-color: var(--primary);
+    outline: 2px solid var(--primary);
     outline-offset: 2px;
   }
   .combobox-row input {
@@ -916,7 +924,7 @@
     border: 0;
     background: transparent;
     color: var(--on-surface);
-    font-size: 13px;
+    font-size: var(--fs-body);
   }
   .combobox-row input:focus-visible {
     outline: none;
@@ -927,21 +935,21 @@
   }
   .field-hint {
     margin: 0;
-    font-size: 11.5px;
+    font-size: var(--fs-caption);
     line-height: 1.45;
     color: var(--muted);
   }
   .project-listbox {
     margin: 0;
-    padding: 4px;
-    max-height: 148px;
+    padding: var(--sp-1);
+    max-height: 136px;
     overflow-y: auto;
-    border: 1px solid var(--border-strong);
-    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     background: var(--surface);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
   }
   .project-option {
     display: flex;
@@ -949,30 +957,28 @@
     flex-direction: column;
     gap: 2px;
     min-width: 0;
-    padding: 6px 9px;
+    padding: 6px 10px;
     border: 1px solid transparent;
     border-left: 3px solid transparent;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--on-surface);
     text-align: left;
     cursor: pointer;
   }
   .project-option.active {
-    background: var(--surface-selected);
-    border-color: var(--border);
-    border-left-color: var(--accent);
+    background: var(--hover);
+    border-left-color: var(--border-control);
   }
   .project-option.selected {
-    background: var(--accent-subtle);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    border-left-color: var(--accent);
+    background: var(--primary-subtle);
+    border-left-color: var(--primary);
   }
   .project-option-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: var(--sp-2);
     min-width: 0;
   }
   .project-option-title {
@@ -983,8 +989,8 @@
     flex: 1;
   }
   .project-option-name {
-    font-size: 12.5px;
-    font-weight: 700;
+    font-size: var(--fs-label);
+    font-weight: 500;
     color: var(--on-surface);
     flex-shrink: 0;
     max-width: 100%;
@@ -993,7 +999,7 @@
     white-space: nowrap;
   }
   .project-option-repo {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--muted);
     min-width: 0;
     overflow: hidden;
@@ -1003,12 +1009,12 @@
   .project-option-badges {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: var(--sp-1);
     flex-shrink: 0;
   }
   .project-option-cwd {
-    font-size: 11px;
-    color: var(--on-surface-sub);
+    font-size: var(--fs-caption);
+    color: var(--muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1017,7 +1023,7 @@
   .field-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    gap: var(--sp-3);
   }
   @media (max-width: 519px) {
     .field-row {
@@ -1027,7 +1033,7 @@
       display: none;
     }
     .preset-card {
-      padding: 6px 8px;
+      padding: 6px var(--sp-2);
     }
   }
 
@@ -1037,16 +1043,16 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: var(--sp-2);
   }
   .preset-manage-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    gap: var(--sp-2);
+    padding: var(--sp-2) 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     background: var(--surface);
   }
   .preset-manage-info {
@@ -1056,13 +1062,13 @@
     min-width: 0;
   }
   .preset-manage-meta {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--muted);
     overflow-wrap: anywhere;
   }
   .preset-manage-actions {
     display: flex;
-    gap: 4px;
+    gap: var(--sp-1);
     flex-shrink: 0;
   }
 </style>
