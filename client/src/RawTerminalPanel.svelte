@@ -599,8 +599,10 @@
     font-family: var(--mono);
     font-size: var(--fs-body-sm);
   }
-  .extra-text-input:focus-visible {
+  .extra-text-input:focus {
+    outline: none;
     border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary);
   }
   @media (max-width: 600px) {
     .raw-terminal-screen {

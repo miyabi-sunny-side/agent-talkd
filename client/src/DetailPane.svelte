@@ -1583,8 +1583,10 @@
     line-height: 1.45;
     resize: vertical;
   }
-  .composer-textarea:focus-visible {
+  .composer-textarea:focus {
+    outline: none;
     border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary);
   }
   .send-btn {
     min-height: 36px;

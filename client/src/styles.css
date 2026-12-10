@@ -196,6 +196,16 @@ a {
   outline: none;
 }
 
+:where(
+  input:not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select
+):focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
 .mono {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
@@ -681,10 +691,12 @@ a {
   font-weight: 400;
   line-height: 1.4;
 }
-.field input:focus-visible,
-.field select:focus-visible,
-.field textarea:focus-visible {
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  outline: none;
   border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
 }
 .field textarea {
   min-height: 84px;

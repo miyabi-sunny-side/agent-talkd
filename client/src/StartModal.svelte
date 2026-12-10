@@ -913,8 +913,7 @@
   }
   .combobox-row:focus-within {
     border-color: var(--primary);
-    outline: 2px solid var(--primary);
-    outline-offset: 2px;
+    box-shadow: 0 0 0 1px var(--primary);
   }
   .combobox-row input {
     flex: 1;
@@ -926,8 +925,9 @@
     color: var(--on-surface);
     font-size: var(--fs-body);
   }
-  .combobox-row input:focus-visible {
+  .combobox-row input:focus {
     outline: none;
+    box-shadow: none;
   }
   .combo-clear,
   .combo-toggle {

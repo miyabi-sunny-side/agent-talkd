@@ -84,7 +84,7 @@ description: >
 - **Destructive / 承認強調**: 破壊的操作および PC での承認待ち即時操作は `danger-subtle` 面＋`1px danger` 枠＋`danger` 文字とし、ホバーで `danger` 塗り・`on-danger` 文字へ切り替える。
 - **無効状態**: `opacity: 0.5` に加えて `border-style: dashed` と `cursor: not-allowed` を併用する。
 - **入力欄・モーダル・テーマ設定**:
-  - 入力欄は `surface-sunken`・`1px border-control` 枠・`6px` 角丸・可視ラベル（`caption`/`muted`）。
+  - 入力欄は `surface-sunken`・`1px border-control` 枠・`6px` 角丸・可視ラベル（`caption`/`muted`）。フォーカス時は外側の輪郭を重ねて二重枠にせず、枠自身を `2px` 相当の `primary` 単線（`border-color: primary` + `box-shadow: 0 0 0 1px primary`、`outline: none`）で示す。
   - モーダルは `surface-raised`・`1px border-subtle`・`12px` 角丸・`16px` 余白・最大高さ `80dvh`、`Escape` と遮蔽幕で閉じてトリガーへフォーカスを戻す。
   - テーマ設定のラジオ選択肢は最小高さ `44px`・`border-control` 枠・選択時は `primary` 枠＋`primary-subtle`、roving `tabindex` と矢印/Home/End キー操作に対応し、選択しても確認できるようモーダルを閉じない。
 - **安全原則**:
@@ -94,7 +94,7 @@ description: >
 
 ## 6. アクセシビリティ
 
-- 全テーマの組み合わせで通常文字 4.5:1 以上、操作部品枠（`border-control`）・UI 部品・フォーカス枠（`2px solid primary`、`outline-offset: 2px`）3.0:1 以上を保つ。
+- 全テーマの組み合わせで通常文字 4.5:1 以上、操作部品枠（`border-control`）・UI 部品・フォーカス枠（一般操作部品は `2px solid primary` + `outline-offset: 2px`、外枠を持つ入力欄は `2px` 相当の `primary` 単線枠）3.0:1 以上を保つ。
 - 状態は色だけで伝えず、形（ドット・スピナー・中抜きリング）・状態名・ARIA 属性を併用する。
 - すべての操作部品にキーボード到達性を確保し、エラーは `role="alert"`、状態変化は `role="status"` / `aria-live="polite"` で通知する。
 - `prefers-reduced-motion: reduce` ですべてのアニメーションとトランジションを停止する。
